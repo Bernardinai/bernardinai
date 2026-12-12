@@ -1,140 +1,498 @@
 import base64
 import datetime
+import html
+import io
+import json
 import os
+import re
+import urllib.parse
+import urllib.request
+
+try:
+    from PIL import Image
+
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
 
 # =====================================================================
-# ČIA ĮRAŠYKITE SAVO AKTYVIAS REKLAMAS
+# 1. RANKINIS REKLAMŲ SĄRAŠAS (NEBŪTINAS – VEIKIA KARTU SU SVETAINE)
 # =====================================================================
-# "leidinys": "religija", "kultura" arba "abi"
-# "nuo" / "iki": data YYYY-MM-DD formatu (jei tuščia "", galioja visada)
-# "failas": paveikslėlio failo pavadinimas esantis folderyje /reklamos/
 REKLAMOS_SARASAS = [
-    # 1 REKLAMA: MoreMins
     {
         "leidinys": "abi",
         "nuo": "2026-08-01",
         "iki": "",
         "failas": "more-mins-hr.jpg",
         "link": "https://www.moremins.com/lt/app/login?ref=y2njoty&setCoupon=BERNARDINAI&partner=bernardinai",
-        "title": "Keliaudami naudokitės pigesniais mobiliasiais duomenimis su MoreMins ir Bernardinai.lt!",
+        "title": "Keliaudami naudokitės pigesniais mobiliaisiais duomenimis su MoreMins ir Bernardinai.lt!",
     },
-    # 2 REKLAMA: Kelionė
-    {
-        "leidinys": "abi",
-        "nuo": "2026-08-01",
-        "iki": "2026-09-30",
-        "failas": "kelione.jpeg",
-        "link": "https://www.zurnalaskelione.lt/prenumerata/",
-        "title": "Skaitykite žurnalą „Kelionė“!",
-    },
-    # 3 REKLAMA: Artuma
-    {
-        "leidinys": "religija",
-        "nuo": "2026-08-01",
-        "iki": "2026-08-31",
-        "failas": "artuma202607-8.gif",
-        "link": "https://artuma.lt/",
-        "title": "Skaitykite žurnalą „Artuma“!",
-    },
-    # Pavyzdys kitai reklamai:
-    # {
-    #     "leidinys": "kultura",
-    #     "nuo": "2026-08-01",
-    #     "iki": "2026-09-01",
-    #     "failas": "nauja_knyga.png",
-    #     "link": "https://www.leidykla.lt/knyga",
-    #     "title": "Knygos reklama"
-    # },
 ]
-# =====================================================================
 
-# GitHub repozitorijos informacija MailerLite laiškams:
 GITHUB_OWNER = "Bernardinai"
 GITHUB_REPO = "bernardinai"
 GITHUB_BRANCH = "main"
 
+WP_ADS_API_URL = os.environ.get(
+    "WP_ADS_API_URL",
+    "https://www.bernardinai.lt/wp-json/brn/v1/savaitrastis-ads",
+)
+CF_SECRET_KEY = os.environ.get(
+    "CF_AUTOMATION_KEY", "BernardinuNaujienlaiskisLabaiSlapt@00"
+)
+INTERNAL_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    " (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    " Bernardinai-Naujienlaiskis-Bot Bernardinai-Internal-Agent-x9K2"
+)
+
+_API_CACHE = {}
+_PDF_IMG_CACHE = {}
+_ROTATION_CACHE = {}
+
+
+def _is_valid_image_bytes(data):
+    if not data or len(data) < 250:
+        return False
+    if data[:3] == b"\xff\xd8\xff":
+        return True
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return True
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return True
+    return False
+
+
+def _email_safe_img_url(url):
+    if not url:
+        return ""
+    clean = url.replace("&#038;", "&").replace("&amp;", "&").strip()
+    if ".webp" in clean.lower():
+        no_scheme = re.sub(r"^https?://", "", clean, flags=re.I)
+        return (
+            "https://images.weserv.nl/?url="
+            f"{urllib.parse.quote(no_scheme, safe='')}&output=jpg&w=640&q=85"
+        )
+    return clean
+
+
+def _download_pdf_data_uri(img_url):
+    if not img_url:
+        return ""
+    if img_url in _PDF_IMG_CACHE:
+        return _PDF_IMG_CACHE[img_url]
+
+    clean_url = img_url.replace("&#038;", "&").replace("&amp;", "&").strip()
+    no_scheme = re.sub(r"^https?://", "", clean_url, flags=re.I)
+    weserv_url = (
+        "https://images.weserv.nl/?url="
+        f"{urllib.parse.quote(no_scheme, safe='')}&output=jpg&w=900&q=86"
+    )
+
+    raw_bytes = None
+    for cand in (clean_url, weserv_url):
+        try:
+            headers = {
+                "User-Agent": INTERNAL_USER_AGENT,
+                "Accept": "image/webp,image/apng,image/*,*/*;q=0.8",
+                "Referer": "https://www.bernardinai.lt/",
+            }
+            if "bernardinai.lt" in cand:
+                headers["X-Bnd-Automate"] = CF_SECRET_KEY
+            req = urllib.request.Request(cand, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = resp.read()
+                if _is_valid_image_bytes(data):
+                    raw_bytes = data
+                    break
+        except Exception:
+            continue
+
+    if not raw_bytes:
+        _PDF_IMG_CACHE[img_url] = ""
+        return ""
+
+    mime = "image/jpeg"
+    out_bytes = raw_bytes
+
+    if HAS_PIL:
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                im.load()
+                if im.width > 1000:
+                    ratio = 1000.0 / float(im.width)
+                    im = im.resize(
+                        (1000, max(1, int(im.height * ratio))), Image.LANCZOS
+                    )
+                buf = io.BytesIO()
+                if im.mode in ("RGBA", "LA") or (
+                    im.mode == "P" and "transparency" in im.info
+                ):
+                    im.save(buf, format="PNG", optimize=True)
+                    mime = "image/png"
+                else:
+                    im.convert("RGB").save(
+                        buf, format="JPEG", quality=86, optimize=True
+                    )
+                    mime = "image/jpeg"
+                out_bytes = buf.getvalue()
+        except Exception:
+            pass
+    else:
+        if raw_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+            mime = "image/png"
+        elif raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+            mime = "image/webp"
+
+    uri = f"data:{mime};base64,{base64.b64encode(out_bytes).decode('ascii')}"
+    _PDF_IMG_CACHE[img_url] = uri
+    return uri
+
 
 def _gauti_vietinio_failo_src(failo_pavadinimas, formatas="pdf"):
     failo_kelias = os.path.join("reklamos", failo_pavadinimas)
-
-    # 1. JEI GENERUOJAME PDF – skaitome failą tiesiai iš disko ir verčiame į base64
     if formatas == "pdf":
         if os.path.exists(failo_kelias):
             try:
                 with open(failo_kelias, "rb") as f:
-                    ext = failo_pavadinimas.lower()
-                    c_type = (
-                        "image/png"
-                        if ext.endswith(".png")
-                        else (
-                            "image/webp"
-                            if ext.endswith(".webp")
-                            else "image/jpeg"
-                        )
-                    )
-                    b64_str = base64.b64encode(f.read()).decode("utf-8")
-                    return f"data:{c_type};base64,{b64_str}"
-            except Exception as e:
-                print(f"Nepavyko perskaityti vietinio failo '{failo_kelias}': {e}")
-        else:
-            print(
-                f"DĖMESIO: Failas '{failo_kelias}' nerastas reklamos folderyje!"
-            )
+                    data = f.read()
+                ext = failo_pavadinimas.lower()
+                c_type = (
+                    "image/png"
+                    if ext.endswith(".png")
+                    else ("image/webp" if ext.endswith(".webp") else "image/jpeg")
+                )
+                return f"data:{c_type};base64,{base64.b64encode(data).decode('ascii')}"
+            except Exception:
+                return ""
         return ""
+    if not os.path.exists(failo_kelias):
+        return ""
+    return (
+        f"https://raw.githubusercontent.com/{GITHUB_OWNER}/"
+        f"{GITHUB_REPO}/{GITHUB_BRANCH}/reklamos/{failo_pavadinimas}"
+    )
 
-    # 2. JEI GENERUOJAME EL. LAIŠKĄ – grąžiname viešą GitHub raw nuorodą
-    else:
-        return (
-            f"https://raw.githubusercontent.com/{GITHUB_OWNER}/"
-            f"{GITHUB_REPO}/{GITHUB_BRANCH}/reklamos/{failo_pavadinimas}"
+
+def _fetch_wp_ads_feed(leidinio_tipas):
+    key = leidinio_tipas.lower().strip()
+    if key in _API_CACHE:
+        return _API_CACHE[key]
+
+    url = f"{WP_ADS_API_URL}?leidinys={urllib.parse.quote(key)}"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": INTERNAL_USER_AGENT,
+                "X-Bnd-Automate": CF_SECRET_KEY,
+                "Referer": "https://www.bernardinai.lt/",
+                "Accept": "application/json",
+            },
         )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                _API_CACHE[key] = data
+                return data
+    except Exception as e:
+        print(f"Įspėjimas: nepavyko nuskaityti WP reklamų API ({e}).")
+
+    _API_CACHE[key] = {}
+    return {}
 
 
-def gauti_reklamos_bloka(leidinio_tipas, vieta_idx=0, formatas="pdf"):
+def _build_rotation_pool(leidinio_tipas):
+    key = leidinio_tipas.lower().strip()
+    if key in _ROTATION_CACHE:
+        return _ROTATION_CACHE[key]
+
     today_str = datetime.datetime.now().strftime("%Y-%m-%d")
 
-    # 1. Atrinkime galiojančias reklamas
-    tinkamos = []
+    paid_pool = []
     for r in REKLAMOS_SARASAS:
-        tinka_leidinys = r.get("leidinys", "").lower() in [
-            leidinio_tipas.lower(),
-            "abi",
-        ]
+        tinka_l = r.get("leidinys", "").lower() in [key, "abi"]
         nuo = r.get("nuo", "")
         iki = r.get("iki", "")
-        tinka_data = (not nuo or nuo <= today_str) and (
-            not iki or today_str <= iki
-        )
+        tinka_d = (not nuo or nuo <= today_str) and (not iki or today_str <= iki)
+        if tinka_l and tinka_d and r.get("failas"):
+            if os.path.exists(os.path.join("reklamos", r["failas"])):
+                paid_pool.append({"source": "manual", "data": r})
 
-        if tinka_leidinys and tinka_data and r.get("failas"):
-            tinkamos.append(r)
+    wp_data = _fetch_wp_ads_feed(key)
+    for d_ad in wp_data.get("direct_ads", []) or []:
+        paid_pool.append({"source": "wp_ad", "data": d_ad})
 
-    # 2. Jei turime galiojančių reklamų – sukame karuselę
-    if tinkamos:
-        r = tinkamos[vieta_idx % len(tinkamos)]
-        img_src = _gauti_vietinio_failo_src(r["failas"], formatas)
-        link_url = r.get("link", "#")
-        title = r.get("title", "Reklama")
+    showcase_pool = [
+        {"source": "wp_showcase", "data": sc}
+        for sc in (wp_data.get("showcases", []) or [])
+        if sc.get("items")
+    ]
+    house_pool = [
+        {"source": "wp_ad", "data": h_ad}
+        for h_ad in (wp_data.get("house_ads", []) or [])
+    ]
 
-        if img_src:
-            if formatas == "pdf":
-                return f"""
-        <div class="ad-box" style="padding: 0; border: none; background: transparent; margin: 30px auto;">
-            <a href="{link_url}">
-                <img src="{img_src}" alt="{title}" style="width: 100%; max-width: 420px; height: auto; border-radius: 6px; display: block; margin: 0 auto;">
+    rotation = []
+    max_len = max(len(paid_pool), len(showcase_pool), 0)
+    for idx in range(max_len):
+        if idx < len(paid_pool):
+            rotation.append(paid_pool[idx])
+        if idx < len(showcase_pool):
+            rotation.append(showcase_pool[idx])
+        if idx < len(house_pool):
+            rotation.append(house_pool[idx])
+    for idx in range(max_len, len(house_pool)):
+        rotation.append(house_pool[idx])
+
+    _ROTATION_CACHE[key] = rotation
+    return rotation
+
+
+def _render_image_banner(img_src, link_url, title, formatas):
+    e_url = html.escape(link_url or "#", quote=True)
+    e_title = html.escape(title or "Reklama", quote=True)
+    if formatas == "pdf":
+        return f"""
+        <div class="ad-box" style="padding: 8px 0 0 0; border: none; background: transparent; margin: 26px auto; max-width: 460px; break-inside: avoid; page-break-inside: avoid;">
+            <div style="font-size: 7.5pt; color: #888; text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 4px; text-align: center;">Reklama</div>
+            <a href="{e_url}">
+                <img src="{img_src}" alt="{e_title}" style="width: 100%; max-width: 460px; height: auto; border-radius: 6px; display: block; margin: 0 auto;">
             </a>
         </div>
-                """
-            else:
-                return f"""
-        <div style="text-align: center; margin: 30px 0; padding: 15px 0; border-top: 1px solid #eee; border-bottom: 1px solid #eee;">
-            <a href="{link_url}" target="_blank" rel="noopener noreferrer">
-                <img src="{img_src}" alt="{title}" style="width: 100%; max-width: 600px; height: auto; border-radius: 6px; display: inline-block;">
-            </a>
-        </div>
-                """
+        """
+    return f"""
+    <div style="text-align: center; margin: 28px 0; padding: 14px 0; border-top: 1px solid #eee; border-bottom: 1px solid #eee;">
+        <div style="font-size: 10px; color: #888; text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 6px;">Reklama</div>
+        <a href="{e_url}" target="_blank" rel="noopener noreferrer">
+            <img src="{img_src}" alt="{e_title}" style="width: 100%; max-width: 600px; height: auto; border-radius: 6px; display: inline-block;">
+        </a>
+    </div>
+    """
 
-    # 3. Jei reklamų nėra arba nerastas failas – rodomas standartinis kvietimas
+
+def _render_smart_house_ad(ad_data, formatas):
+    kind = ad_data.get("kind", "smart_direct")
+    click_url = html.escape(
+        ad_data.get("click_url") or "https://www.bernardinai.lt/parama/", quote=True
+    )
+
+    if kind == "smart_sms":
+        if formatas == "pdf":
+            return f"""
+            <div class="ad-box" style="background-color: #faf8f5; border: 1.5px solid #e7e2da; border-left: 4px solid #7a2222; border-radius: 8px; padding: 14px 16px; margin: 26px auto; max-width: 460px; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+                <div style="font-size: 8pt; font-weight: bold; color: #7a2222; text-transform: uppercase; letter-spacing: 0.6px; margin-bottom: 4px;">Greita parama „Bernardinai.lt“ • SMS 1679</div>
+                <div style="font-size: 10.5pt; font-weight: bold; color: #1c1917; margin-bottom: 6px;">Prisidėkite prie laisvo žodžio viena SMS žinute:</div>
+                <div style="font-size: 9pt; color: #444; line-height: 1.45; margin-bottom: 10px;">
+                    Siųskite <strong>iv2 bernardinai</strong> (2 €), <strong>iv5 bernardinai</strong> (5 €) arba <strong>iv8 bernardinai</strong> (8 €) numeriu <strong>1679</strong>.
+                </div>
+                <a href="{click_url}" style="display: inline-block; background-color: #1c1917; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 9pt; padding: 7px 14px; border-radius: 5px;">Paremti internetu (100% redakcijai) →</a>
+            </div>
+            """
+        return f"""
+        <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 28px 0; background-color: #faf8f5; border: 2px solid #e7e2da; border-radius: 8px;">
+            <tr>
+                <td style="padding: 18px 20px; font-family: Arial, sans-serif; color: #1c1917;">
+                    <div style="font-size: 11px; font-weight: bold; text-transform: uppercase; color: #78716c;">Greita parama SMS numeriu <span style="color: #7a2222; font-size: 15px;">1679</span></div>
+                    <div style="font-size: 16px; font-weight: bold; color: #1c1917; margin: 6px 0 8px 0;">Siųskite žinutę arba paremkite be komisinių:</div>
+                    <div style="font-size: 13px; color: #444; line-height: 1.5; margin-bottom: 14px;">
+                        • <strong>iv2 bernardinai</strong> (2 €) &nbsp;|&nbsp; <strong>iv5 bernardinai</strong> (5 €) &nbsp;|&nbsp; <strong>iv8 bernardinai</strong> (8 €)
+                    </div>
+                    <a href="{click_url}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #1c1917; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 13px; padding: 10px 18px; border-radius: 6px;">Paremti be operatorių mokesčių (100% mums) →</a>
+                </td>
+            </tr>
+        </table>
+        """
+
+    if kind == "smart_gpm":
+        if formatas == "pdf":
+            return f"""
+            <div class="ad-box" style="background-color: #7a2222; border: none; border-radius: 8px; padding: 15px 18px; margin: 26px auto; max-width: 460px; color: #ffffff; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+                <div style="font-size: 13pt; font-weight: bold; color: #fecaca; margin-bottom: 4px;">Skirkite 1,2 % GPM „Bernardinai.lt“</div>
+                <div style="font-size: 9pt; color: #ffffff; line-height: 1.45; margin-bottom: 10px;">
+                    Tai Jums nieko papildomai nekainuoja. Gavėjo kodas VMI EDS sistemoje: <strong>300671187</strong> (VšĮ Bernardinai.lt).
+                </div>
+                <a href="{click_url}" style="display: inline-block; background-color: #ffffff; color: #7a2222; text-decoration: none; font-weight: bold; font-size: 9pt; padding: 7px 14px; border-radius: 5px;">Kaip skirti per 2 min. →</a>
+            </div>
+            """
+        return f"""
+        <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 28px 0; background-color: #7f1d1d; border-radius: 8px;">
+            <tr>
+                <td style="padding: 20px 22px; font-family: Arial, sans-serif; color: #ffffff;">
+                    <div style="font-size: 22px; font-weight: bold; color: #fecaca; margin-bottom: 6px;">1,2 % GPM „Bernardinai.lt“ išlikimui</div>
+                    <div style="font-size: 14px; color: #ffffff; line-height: 1.5; margin-bottom: 14px;">
+                        Paverskite sumokėtus mokesčius laisvu ir giliu žodžiu. Gavėjo kodas VMI sistemoje: <strong>300671187</strong>.
+                    </div>
+                    <a href="{click_url}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #ffffff; color: #7f1d1d; text-decoration: none; font-weight: bold; font-size: 13px; padding: 10px 18px; border-radius: 6px;">Instrukcija kaip skirti →</a>
+                </td>
+            </tr>
+        </table>
+        """
+
+    if formatas == "pdf":
+        return f"""
+        <div class="ad-box" style="background-color: #1c1917; border: none; border-left: 4px solid #d9381e; border-radius: 8px; padding: 15px 18px; margin: 26px auto; max-width: 460px; color: #ffffff; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+            <div style="font-size: 8pt; text-transform: uppercase; color: #fca5a5; letter-spacing: 0.6px; margin-bottom: 4px;">Nepriklausoma žurnalistika • 100% redakcijai</div>
+            <div style="font-size: 11.5pt; font-weight: bold; color: #ffffff; margin-bottom: 6px;">Laisvas žodis gyvas Jūsų dėka.</div>
+            <div style="font-size: 9pt; color: #d6d3d1; line-height: 1.45; margin-bottom: 10px;">
+                „Bernardinai.lt“ kuria atvirą turinį be mokamų sienų tik skaitytojų paramos dėka.
+            </div>
+            <a href="{click_url}" style="display: inline-block; background-color: #d9381e; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 9pt; padding: 7px 14px; border-radius: 5px;">Paremti „Bernardinai.lt“ →</a>
+        </div>
+        """
+    return f"""
+    <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 28px 0; background-color: #1c1917; border-radius: 8px;">
+        <tr>
+            <td style="padding: 20px 22px; font-family: Arial, sans-serif; color: #ffffff;">
+                <div style="font-size: 11px; text-transform: uppercase; color: #fca5a5; font-weight: bold; margin-bottom: 6px;">100% redakcijai • Be mokamų sienų</div>
+                <div style="font-size: 19px; font-weight: bold; color: #ffffff; margin-bottom: 8px;">Vertinate ramią ir gilią žurnalistiką?</div>
+                <div style="font-size: 14px; color: #d6d3d1; line-height: 1.5; margin-bottom: 14px;">
+                    Jūsų parama leidžia „Bernardinai.lt“ redakcijai išlikti nepriklausomai ir atvirai visiems skaitytojams.
+                </div>
+                <a href="{click_url}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #d9381e; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 14px; padding: 11px 20px; border-radius: 6px;">Paremti „Bernardinai.lt“ →</a>
+            </td>
+        </tr>
+    </table>
+    """
+
+
+def _render_showcase_block(sc, formatas):
+    accent = html.escape(sc.get("accent") or "#7a2222", quote=True)
+    badge = html.escape(sc.get("badge") or "Partnerių rekomendacija")
+    heading = html.escape(sc.get("heading") or "")
+    sub = html.escape(sc.get("sub") or "")
+    btn_label = html.escape(sc.get("btn_label") or "Žiūrėti →")
+    btn_url = html.escape(sc.get("btn_url") or "#", quote=True)
+    is_gymglish = bool(sc.get("is_gymglish"))
+    items = sc.get("items") or []
+    if not items:
+        return ""
+
+    if formatas == "pdf":
+        cards_html = ""
+        if is_gymglish:
+            rows = ""
+            for it in items[:5]:
+                it_t = html.escape(it.get("title") or "")
+                it_p = html.escape(it.get("price") or "")
+                it_u = html.escape(it.get("url") or btn_url, quote=True)
+                rows += (
+                    f'<tr><td style="padding: 5px 8px; background: #ffffff; border: 1px solid #e5e7eb; font-size: 8.5pt;">'
+                    f'<a href="{it_u}" style="text-decoration: none; color: #111827; font-weight: bold;">{it_t}</a>'
+                    f'</td><td align="right" style="padding: 5px 8px; background: #ffffff; border: 1px solid #e5e7eb; border-left: none; font-size: 8.5pt; white-space: nowrap;">'
+                    f'<a href="{it_u}" style="text-decoration: none; color: {accent}; font-weight: bold;">{it_p} →</a>'
+                    f"</td></tr>"
+                )
+            cards_html = f'<table width="100%" cellpadding="0" cellspacing="4" border="0" style="margin-bottom: 8px; border-collapse: separate;">{rows}</table>'
+        else:
+            valid_cards = []
+            for it in items:
+                img_uri = _download_pdf_data_uri(it.get("img") or "")
+                if img_uri:
+                    valid_cards.append((it, img_uri))
+                if len(valid_cards) >= 2:
+                    break
+            if not valid_cards:
+                return ""
+            col_w = int(100 / len(valid_cards))
+            cells = ""
+            for it, img_uri in valid_cards:
+                it_t = html.escape(it.get("title") or "")
+                it_p = html.escape(it.get("price") or "")
+                it_cta = html.escape(it.get("cta") or "Įsigyti →")
+                it_u = html.escape(it.get("url") or btn_url, quote=True)
+                cells += (
+                    f'<td width="{col_w}%" valign="top" style="background: #ffffff; border: 1px solid #e5e7eb; border-radius: 6px; padding: 7px; text-align: center;">'
+                    f'<a href="{it_u}" style="text-decoration: none; color: #111827; display: block;">'
+                    f'<img src="{img_uri}" style="width: auto; max-width: 100%; max-height: 85px; height: auto; display: block; margin: 0 auto 5px auto;">'
+                    f'<div style="font-size: 8pt; font-weight: bold; line-height: 1.25; margin-bottom: 4px; color: #1f2937;">{it_t}</div>'
+                    f'<div style="font-size: 8pt; font-weight: bold; color: #1b7e2b;">{it_p} <span style="color: {accent};">{it_cta}</span></div>'
+                    f"</a></td>"
+                )
+            cards_html = f'<table width="100%" cellpadding="0" cellspacing="6" border="0" style="margin-bottom: 6px; border-collapse: separate;"><tr>{cells}</tr></table>'
+
+        return f"""
+        <div class="ad-box" style="background-color: #fdfcfb; border: 1px solid #e5e0dc; border-left: 4px solid {accent}; border-radius: 8px; padding: 12px 14px; margin: 26px auto; max-width: 480px; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+            <div style="margin-bottom: 5px;">
+                <span style="display: inline-block; background-color: {accent}; color: #ffffff; font-size: 7.5pt; font-weight: bold; text-transform: uppercase; padding: 2px 7px; border-radius: 3px;">{badge}</span>
+                <span style="font-size: 7pt; color: #6b7280; text-transform: uppercase; margin-left: 6px;">Partnerių turinys • Reklama</span>
+            </div>
+            <div style="font-size: 10.5pt; font-weight: bold; color: #111827; line-height: 1.25; margin-bottom: 4px;">{heading}</div>
+            <div style="font-size: 8.5pt; color: #4b5563; line-height: 1.35; margin-bottom: 8px;">{sub}</div>
+            {cards_html}
+            <div style="text-align: right;">
+                <a href="{btn_url}" style="display: inline-block; font-size: 8.5pt; font-weight: bold; color: {accent}; text-decoration: none; border: 1px solid {accent}; padding: 4px 10px; border-radius: 4px; background: #ffffff;">{btn_label}</a>
+            </div>
+        </div>
+        """
+
+    # EL. PAŠTO (MAILERLITE / OUTLOOK) LENTELINIS MAKETAS
+    if is_gymglish:
+        rows_html = ""
+        for it in items[:5]:
+            it_t = html.escape(it.get("title") or "")
+            it_p = html.escape(it.get("price") or "")
+            it_u = html.escape(it.get("url") or btn_url, quote=True)
+            rows_html += (
+                f'<tr><td style="padding: 9px 12px; background-color: #ffffff; border: 1px solid #e5e7eb; border-right: none; font-family: Arial, sans-serif; font-size: 14px; font-weight: bold;">'
+                f'<a href="{it_u}" target="_blank" rel="noopener noreferrer" style="text-decoration: none; color: #111827;">{it_t}</a>'
+                f'</td><td align="right" style="padding: 9px 12px; background-color: #ffffff; border: 1px solid #e5e7eb; border-left: none; font-family: Arial, sans-serif; font-size: 13px; font-weight: bold; white-space: nowrap;">'
+                f'<a href="{it_u}" target="_blank" rel="noopener noreferrer" style="text-decoration: none; color: {accent};">{it_p} →</a>'
+                f'</td></tr><tr><td colspan="2" height="6"></td></tr>'
+            )
+        inner_table = f'<table width="100%" cellpadding="0" cellspacing="0" border="0">{rows_html}</table>'
+    else:
+        cells = ""
+        valid_items = [it for it in items[:3] if it.get("img")]
+        if not valid_items:
+            return ""
+        col_w = int(100 / len(valid_items))
+        for it in valid_items:
+            img_u = html.escape(_email_safe_img_url(it.get("img") or ""), quote=True)
+            it_t = html.escape(it.get("title") or "")
+            it_p = html.escape(it.get("price") or "")
+            it_cta = html.escape(it.get("cta") or "Įsigyti →")
+            it_u = html.escape(it.get("url") or btn_url, quote=True)
+            cells += (
+                f'<td width="{col_w}%" valign="top" style="padding: 5px;">'
+                f'<table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #ffffff; border: 1px solid #e5e7eb; border-radius: 6px;">'
+                f'<tr><td align="center" style="padding: 10px 8px 6px 8px;">'
+                f'<a href="{it_u}" target="_blank" rel="noopener noreferrer">'
+                f'<img src="{img_u}" alt="{it_t}" style="width: auto; max-width: 100%; max-height: 125px; height: auto; display: block; margin: 0 auto; border: 0;">'
+                f"</a></td></tr>"
+                f'<tr><td style="padding: 0 10px 8px 10px; font-family: Arial, sans-serif; font-size: 13px; font-weight: bold; color: #1f2937; line-height: 1.3;">'
+                f'<a href="{it_u}" target="_blank" rel="noopener noreferrer" style="color: #1f2937; text-decoration: none;">{it_t}</a>'
+                f"</td></tr>"
+                f'<tr><td style="padding: 6px 10px 10px 10px; font-family: Arial, sans-serif; font-size: 12px; font-weight: bold; border-top: 1px solid #f3f4f6;">'
+                f'<a href="{it_u}" target="_blank" rel="noopener noreferrer" style="text-decoration: none;">'
+                f'<span style="color: #1b7e2b;">{it_p}</span> &nbsp;<span style="color: {accent};">{it_cta}</span>'
+                f"</a></td></tr></table></td>"
+            )
+        inner_table = f'<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>{cells}</tr></table>'
+
+    return f"""
+    <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 28px 0; background-color: #fdfcfb; border: 1px solid #e5e0dc; border-left: 5px solid {accent}; border-radius: 8px;">
+        <tr>
+            <td style="padding: 18px 18px; font-family: Arial, sans-serif;">
+                <div style="margin-bottom: 8px;">
+                    <span style="display: inline-block; background-color: {accent}; color: #ffffff; font-size: 11px; font-weight: bold; text-transform: uppercase; padding: 3px 8px; border-radius: 4px;">{badge}</span>
+                    <span style="font-size: 11px; color: #6b7280; text-transform: uppercase; margin-left: 8px;">Partnerių turinys • Reklama</span>
+                </div>
+                <div style="font-size: 18px; font-weight: bold; color: #111827; margin-bottom: 6px; line-height: 1.3;">{heading}</div>
+                <div style="font-size: 13px; color: #4b5563; margin-bottom: 14px; line-height: 1.4;">{sub}</div>
+                {inner_table}
+                <div style="text-align: right; margin-top: 12px;">
+                    <a href="{btn_url}" target="_blank" rel="noopener noreferrer" style="display: inline-block; font-size: 13px; font-weight: bold; color: {accent}; text-decoration: none; border: 1.5px solid {accent}; padding: 7px 14px; border-radius: 5px; background-color: #ffffff;">{btn_label}</a>
+                </div>
+            </td>
+        </tr>
+    </table>
+    """
+
+
+def _render_fallback_block(formatas):
     if formatas == "pdf":
         return """
         <div class="ad-box">
@@ -142,10 +500,49 @@ def gauti_reklamos_bloka(leidinio_tipas, vieta_idx=0, formatas="pdf"):
             <div class="ad-contact">Kreipkitės: <a href="mailto:reklama@bernardinai.lt">reklama@bernardinai.lt</a></div>
         </div>
         """
-    else:
-        return """
-        <div style="margin: 30px auto; padding: 15px; background-color: #fcfcfc; border: 1px dashed #ccc; border-radius: 6px; text-align: center; max-width: 500px;">
-            <div style="font-size: 13px; font-weight: bold; color: #444; text-transform: uppercase; margin-bottom: 5px;">Čia galėtų būti Jūsų reklama</div>
-            <div style="font-size: 13px; color: #666;">Kreipkitės: <a href="mailto:reklama@bernardinai.lt" style="color: #7a2222; font-weight: bold; text-decoration: none;">reklama@bernardinai.lt</a></div>
-        </div>
-        """
+    return """
+    <div style="margin: 30px auto; padding: 15px; background-color: #fcfcfc; border: 1px dashed #ccc; border-radius: 6px; text-align: center; max-width: 500px;">
+        <div style="font-size: 13px; font-weight: bold; color: #444; text-transform: uppercase; margin-bottom: 5px;">Čia galėtų būti Jūsų reklama</div>
+        <div style="font-size: 13px; color: #666;">Kreipkitės: <a href="mailto:reklama@bernardinai.lt" style="color: #7a2222; font-weight: bold; text-decoration: none;">reklama@bernardinai.lt</a></div>
+    </div>
+    """
+
+
+def gauti_reklamos_bloka(leidinio_tipas, vieta_idx=0, formatas="pdf"):
+    pool = _build_rotation_pool(leidinio_tipas)
+    if not pool:
+        return _render_fallback_block(formatas)
+
+    total = len(pool)
+    for offset in range(total):
+        entry = pool[(vieta_idx + offset) % total]
+        src = entry["source"]
+        data = entry["data"]
+
+        if src == "manual":
+            img_src = _gauti_vietinio_failo_src(data["failas"], formatas)
+            if img_src:
+                return _render_image_banner(
+                    img_src, data.get("link", "#"), data.get("title", "Reklama"), formatas
+                )
+        elif src == "wp_ad":
+            kind = data.get("kind", "image")
+            if kind == "image":
+                raw_img = data.get("img", "")
+                img_src = (
+                    _download_pdf_data_uri(raw_img)
+                    if formatas == "pdf"
+                    else _email_safe_img_url(raw_img)
+                )
+                if img_src:
+                    return _render_image_banner(
+                        img_src, data.get("click_url", "#"), data.get("title", "Reklama"), formatas
+                    )
+            else:
+                return _render_smart_house_ad(data, formatas)
+        elif src == "wp_showcase":
+            rendered = _render_showcase_block(data, formatas)
+            if rendered:
+                return rendered
+
+    return _render_fallback_block(formatas)
