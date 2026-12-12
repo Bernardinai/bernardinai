@@ -18,16 +18,7 @@ except ImportError:
 # =====================================================================
 # 1. RANKINIS REKLAMŲ SĄRAŠAS (NEBŪTINAS – VEIKIA KARTU SU SVETAINE)
 # =====================================================================
-REKLAMOS_SARASAS = [
-    {
-        "leidinys": "abi",
-        "nuo": "2026-08-01",
-        "iki": "",
-        "failas": "more-mins-hr.jpg",
-        "link": "https://www.moremins.com/lt/app/login?ref=y2njoty&setCoupon=BERNARDINAI&partner=bernardinai",
-        "title": "Keliaudami naudokitės pigesniais mobiliaisiais duomenimis su MoreMins ir Bernardinai.lt!",
-    },
-]
+REKLAMOS_SARASAS = []
 
 GITHUB_OWNER = "Bernardinai"
 GITHUB_REPO = "bernardinai"
