@@ -16,7 +16,7 @@ except ImportError:
     HAS_PIL = False
 
 # =====================================================================
-# 1. RANKINIS REKLAMŲ SĄRAŠAS (NEBŪTINAS – VEIKIA KARTU SU SVETAINE)
+# 1. RANKINIS REKLAMŲ SĄRAŠAS (tuščia = viskas imama iš WordPress)
 # =====================================================================
 REKLAMOS_SARASAS = []
 
@@ -69,9 +69,10 @@ def _email_safe_img_url(url):
     return clean
 
 
-def _download_pdf_data_uri(img_url):
+def _download_pdf_image_info(img_url):
+    """Grąžina (data_uri, width, height)."""
     if not img_url:
-        return ""
+        return ("", 0, 0)
     if img_url in _PDF_IMG_CACHE:
         return _PDF_IMG_CACHE[img_url]
 
@@ -79,7 +80,7 @@ def _download_pdf_data_uri(img_url):
     no_scheme = re.sub(r"^https?://", "", clean_url, flags=re.I)
     weserv_url = (
         "https://images.weserv.nl/?url="
-        f"{urllib.parse.quote(no_scheme, safe='')}&output=jpg&w=900&q=86"
+        f"{urllib.parse.quote(no_scheme, safe='')}&output=jpg&w=1000&q=88"
     )
 
     raw_bytes = None
@@ -102,21 +103,23 @@ def _download_pdf_data_uri(img_url):
             continue
 
     if not raw_bytes:
-        _PDF_IMG_CACHE[img_url] = ""
-        return ""
+        _PDF_IMG_CACHE[img_url] = ("", 0, 0)
+        return ("", 0, 0)
 
     mime = "image/jpeg"
     out_bytes = raw_bytes
+    w, h = 0, 0
 
     if HAS_PIL:
         try:
             with Image.open(io.BytesIO(raw_bytes)) as im:
                 im.load()
-                if im.width > 1000:
-                    ratio = 1000.0 / float(im.width)
+                if im.width > 1100:
+                    ratio = 1100.0 / float(im.width)
                     im = im.resize(
-                        (1000, max(1, int(im.height * ratio))), Image.LANCZOS
+                        (1100, max(1, int(im.height * ratio))), Image.LANCZOS
                     )
+                w, h = im.size
                 buf = io.BytesIO()
                 if im.mode in ("RGBA", "LA") or (
                     im.mode == "P" and "transparency" in im.info
@@ -125,7 +128,7 @@ def _download_pdf_data_uri(img_url):
                     mime = "image/png"
                 else:
                     im.convert("RGB").save(
-                        buf, format="JPEG", quality=86, optimize=True
+                        buf, format="JPEG", quality=88, optimize=True
                     )
                     mime = "image/jpeg"
                 out_bytes = buf.getvalue()
@@ -138,8 +141,9 @@ def _download_pdf_data_uri(img_url):
             mime = "image/webp"
 
     uri = f"data:{mime};base64,{base64.b64encode(out_bytes).decode('ascii')}"
-    _PDF_IMG_CACHE[img_url] = uri
-    return uri
+    res = (uri, w, h)
+    _PDF_IMG_CACHE[img_url] = res
+    return res
 
 
 def _gauti_vietinio_failo_src(failo_pavadinimas, formatas="pdf"):
@@ -242,23 +246,24 @@ def _build_rotation_pool(leidinio_tipas):
     return rotation
 
 
-def _render_image_banner(img_src, link_url, title, formatas):
+def _render_image_banner(img_src, link_url, title, formatas, max_w=520):
     e_url = html.escape(link_url or "#", quote=True)
     e_title = html.escape(title or "Reklama", quote=True)
     if formatas == "pdf":
+        # SVARBU: display: block ant <a> būtina, kad WeasyPrint sukurtų paspaudžiamą PDF nuorodą!
         return f"""
-        <div class="ad-box" style="padding: 8px 0 0 0; border: none; background: transparent; margin: 26px auto; max-width: 460px; break-inside: avoid; page-break-inside: avoid;">
-            <div style="font-size: 7.5pt; color: #888; text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 4px; text-align: center;">Reklama</div>
-            <a href="{e_url}">
-                <img src="{img_src}" alt="{e_title}" style="width: 100%; max-width: 460px; height: auto; border-radius: 6px; display: block; margin: 0 auto;">
+        <div class="ad-box" style="padding: 4px 0 0 0; border: none; background: transparent; margin: 18px auto; max-width: {max_w}px; break-inside: avoid; page-break-inside: avoid; text-align: center;">
+            <div style="font-size: 7.5pt; color: #888888; text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 5px; text-align: center;">Reklama</div>
+            <a href="{e_url}" style="display: block; width: 100%; max-width: {max_w}px; margin: 0 auto; text-decoration: none; border: 0;">
+                <img src="{img_src}" alt="{e_title}" style="width: 100%; max-width: {max_w}px; max-height: 290px; height: auto; object-fit: contain; border-radius: 6px; display: block; margin: 0 auto; border: 0;">
             </a>
         </div>
         """
     return f"""
     <div style="text-align: center; margin: 28px 0; padding: 14px 0; border-top: 1px solid #eee; border-bottom: 1px solid #eee;">
         <div style="font-size: 10px; color: #888; text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 6px;">Reklama</div>
-        <a href="{e_url}" target="_blank" rel="noopener noreferrer">
-            <img src="{img_src}" alt="{e_title}" style="width: 100%; max-width: 600px; height: auto; border-radius: 6px; display: inline-block;">
+        <a href="{e_url}" target="_blank" rel="noopener noreferrer" style="display: inline-block; text-decoration: none;">
+            <img src="{img_src}" alt="{e_title}" style="width: 100%; max-width: 600px; height: auto; border-radius: 6px; display: block; border: 0;">
         </a>
     </div>
     """
@@ -273,7 +278,7 @@ def _render_smart_house_ad(ad_data, formatas):
     if kind == "smart_sms":
         if formatas == "pdf":
             return f"""
-            <div class="ad-box" style="background-color: #faf8f5; border: 1.5px solid #e7e2da; border-left: 4px solid #7a2222; border-radius: 8px; padding: 14px 16px; margin: 26px auto; max-width: 460px; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+            <div class="ad-box" style="background-color: #faf8f5; border: 1.5px solid #e7e2da; border-left: 4px solid #7a2222; border-radius: 8px; padding: 14px 16px; margin: 18px auto; max-width: 520px; text-align: left; break-inside: avoid; page-break-inside: avoid;">
                 <div style="font-size: 8pt; font-weight: bold; color: #7a2222; text-transform: uppercase; letter-spacing: 0.6px; margin-bottom: 4px;">Greita parama „Bernardinai.lt“ • SMS 1679</div>
                 <div style="font-size: 10.5pt; font-weight: bold; color: #1c1917; margin-bottom: 6px;">Prisidėkite prie laisvo žodžio viena SMS žinute:</div>
                 <div style="font-size: 9pt; color: #444; line-height: 1.45; margin-bottom: 10px;">
@@ -300,7 +305,7 @@ def _render_smart_house_ad(ad_data, formatas):
     if kind == "smart_gpm":
         if formatas == "pdf":
             return f"""
-            <div class="ad-box" style="background-color: #7a2222; border: none; border-radius: 8px; padding: 15px 18px; margin: 26px auto; max-width: 460px; color: #ffffff; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+            <div class="ad-box" style="background-color: #7a2222; border: none; border-radius: 8px; padding: 15px 18px; margin: 18px auto; max-width: 520px; color: #ffffff; text-align: left; break-inside: avoid; page-break-inside: avoid;">
                 <div style="font-size: 13pt; font-weight: bold; color: #fecaca; margin-bottom: 4px;">Skirkite 1,2 % GPM „Bernardinai.lt“</div>
                 <div style="font-size: 9pt; color: #ffffff; line-height: 1.45; margin-bottom: 10px;">
                     Tai Jums nieko papildomai nekainuoja. Gavėjo kodas VMI EDS sistemoje: <strong>300671187</strong> (VšĮ Bernardinai.lt).
@@ -324,7 +329,7 @@ def _render_smart_house_ad(ad_data, formatas):
 
     if formatas == "pdf":
         return f"""
-        <div class="ad-box" style="background-color: #1c1917; border: none; border-left: 4px solid #d9381e; border-radius: 8px; padding: 15px 18px; margin: 26px auto; max-width: 460px; color: #ffffff; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+        <div class="ad-box" style="background-color: #1c1917; border: none; border-left: 4px solid #d9381e; border-radius: 8px; padding: 15px 18px; margin: 18px auto; max-width: 520px; color: #ffffff; text-align: left; break-inside: avoid; page-break-inside: avoid;">
             <div style="font-size: 8pt; text-transform: uppercase; color: #fca5a5; letter-spacing: 0.6px; margin-bottom: 4px;">Nepriklausoma žurnalistika • 100% redakcijai</div>
             <div style="font-size: 11.5pt; font-weight: bold; color: #ffffff; margin-bottom: 6px;">Laisvas žodis gyvas Jūsų dėka.</div>
             <div style="font-size: 9pt; color: #d6d3d1; line-height: 1.45; margin-bottom: 10px;">
@@ -371,16 +376,16 @@ def _render_showcase_block(sc, formatas):
                 it_u = html.escape(it.get("url") or btn_url, quote=True)
                 rows += (
                     f'<tr><td style="padding: 5px 8px; background: #ffffff; border: 1px solid #e5e7eb; font-size: 8.5pt;">'
-                    f'<a href="{it_u}" style="text-decoration: none; color: #111827; font-weight: bold;">{it_t}</a>'
+                    f'<a href="{it_u}" style="display: block; text-decoration: none; color: #111827; font-weight: bold;">{it_t}</a>'
                     f'</td><td align="right" style="padding: 5px 8px; background: #ffffff; border: 1px solid #e5e7eb; border-left: none; font-size: 8.5pt; white-space: nowrap;">'
-                    f'<a href="{it_u}" style="text-decoration: none; color: {accent}; font-weight: bold;">{it_p} →</a>'
+                    f'<a href="{it_u}" style="display: block; text-decoration: none; color: {accent}; font-weight: bold;">{it_p} →</a>'
                     f"</td></tr>"
                 )
             cards_html = f'<table width="100%" cellpadding="0" cellspacing="4" border="0" style="margin-bottom: 8px; border-collapse: separate;">{rows}</table>'
         else:
             valid_cards = []
             for it in items:
-                img_uri = _download_pdf_data_uri(it.get("img") or "")
+                img_uri, _, _ = _download_pdf_image_info(it.get("img") or "")
                 if img_uri:
                     valid_cards.append((it, img_uri))
                 if len(valid_cards) >= 2:
@@ -396,8 +401,8 @@ def _render_showcase_block(sc, formatas):
                 it_u = html.escape(it.get("url") or btn_url, quote=True)
                 cells += (
                     f'<td width="{col_w}%" valign="top" style="background: #ffffff; border: 1px solid #e5e7eb; border-radius: 6px; padding: 7px; text-align: center;">'
-                    f'<a href="{it_u}" style="text-decoration: none; color: #111827; display: block;">'
-                    f'<img src="{img_uri}" style="width: auto; max-width: 100%; max-height: 85px; height: auto; display: block; margin: 0 auto 5px auto;">'
+                    f'<a href="{it_u}" style="display: block; width: 100%; text-decoration: none; color: #111827;">'
+                    f'<img src="{img_uri}" style="width: auto; max-width: 100%; max-height: 85px; height: auto; display: block; margin: 0 auto 5px auto; border: 0;">'
                     f'<div style="font-size: 8pt; font-weight: bold; line-height: 1.25; margin-bottom: 4px; color: #1f2937;">{it_t}</div>'
                     f'<div style="font-size: 8pt; font-weight: bold; color: #1b7e2b;">{it_p} <span style="color: {accent};">{it_cta}</span></div>'
                     f"</a></td>"
@@ -405,7 +410,7 @@ def _render_showcase_block(sc, formatas):
             cards_html = f'<table width="100%" cellpadding="0" cellspacing="6" border="0" style="margin-bottom: 6px; border-collapse: separate;"><tr>{cells}</tr></table>'
 
         return f"""
-        <div class="ad-box" style="background-color: #fdfcfb; border: 1px solid #e5e0dc; border-left: 4px solid {accent}; border-radius: 8px; padding: 12px 14px; margin: 26px auto; max-width: 480px; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+        <div class="ad-box" style="background-color: #fdfcfb; border: 1px solid #e5e0dc; border-left: 4px solid {accent}; border-radius: 8px; padding: 12px 14px; margin: 18px auto; max-width: 520px; text-align: left; break-inside: avoid; page-break-inside: avoid;">
             <div style="margin-bottom: 5px;">
                 <span style="display: inline-block; background-color: {accent}; color: #ffffff; font-size: 7.5pt; font-weight: bold; text-transform: uppercase; padding: 2px 7px; border-radius: 3px;">{badge}</span>
                 <span style="font-size: 7pt; color: #6b7280; text-transform: uppercase; margin-left: 6px;">Partnerių turinys • Reklama</span>
@@ -419,7 +424,6 @@ def _render_showcase_block(sc, formatas):
         </div>
         """
 
-    # EL. PAŠTO (MAILERLITE / OUTLOOK) LENTELINIS MAKETAS
     if is_gymglish:
         rows_html = ""
         for it in items[:5]:
@@ -499,7 +503,44 @@ def _render_fallback_block(formatas):
     """
 
 
-def gauti_reklamos_bloka(leidinio_tipas, vieta_idx=0, formatas="pdf"):
+def _render_single_entry(entry, formatas, siauras=False):
+    src = entry["source"]
+    data = entry["data"]
+    max_w = 320 if siauras else 520
+
+    if src == "manual":
+        img_src = _gauti_vietinio_failo_src(data["failas"], formatas)
+        if img_src:
+            return _render_image_banner(
+                img_src, data.get("link", "#"), data.get("title", "Reklama"), formatas, max_w=max_w
+            )
+    elif src == "wp_ad":
+        kind = data.get("kind", "image")
+        if kind == "image":
+            raw_img = (data.get("img_box") or data.get("img", "")) if siauras else data.get("img", "")
+            if formatas == "pdf":
+                img_src, w, h = _download_pdf_image_info(raw_img)
+                if not img_src:
+                    return ""
+                # Siaurame 2-stulpelių makete praleidžiame labai plačias panoramines (980x200) juostas
+                if siauras and h > 0 and (float(w) / float(h)) > 3.2:
+                    return ""
+                return _render_image_banner(
+                    img_src, data.get("click_url", "#"), data.get("title", "Reklama"), formatas, max_w=max_w
+                )
+            img_src = _email_safe_img_url(data.get("img", ""))
+            if img_src:
+                return _render_image_banner(
+                    img_src, data.get("click_url", "#"), data.get("title", "Reklama"), formatas, max_w=max_w
+                )
+        else:
+            return _render_smart_house_ad(data, formatas)
+    elif src == "wp_showcase":
+        return _render_showcase_block(data, formatas)
+    return ""
+
+
+def gauti_reklamos_bloka(leidinio_tipas, vieta_idx=0, formatas="pdf", siauras=False):
     pool = _build_rotation_pool(leidinio_tipas)
     if not pool:
         return _render_fallback_block(formatas)
@@ -507,33 +548,51 @@ def gauti_reklamos_bloka(leidinio_tipas, vieta_idx=0, formatas="pdf"):
     total = len(pool)
     for offset in range(total):
         entry = pool[(vieta_idx + offset) % total]
-        src = entry["source"]
-        data = entry["data"]
-
-        if src == "manual":
-            img_src = _gauti_vietinio_failo_src(data["failas"], formatas)
-            if img_src:
-                return _render_image_banner(
-                    img_src, data.get("link", "#"), data.get("title", "Reklama"), formatas
-                )
-        elif src == "wp_ad":
-            kind = data.get("kind", "image")
-            if kind == "image":
-                raw_img = data.get("img", "")
-                img_src = (
-                    _download_pdf_data_uri(raw_img)
-                    if formatas == "pdf"
-                    else _email_safe_img_url(raw_img)
-                )
-                if img_src:
-                    return _render_image_banner(
-                        img_src, data.get("click_url", "#"), data.get("title", "Reklama"), formatas
-                    )
-            else:
-                return _render_smart_house_ad(data, formatas)
-        elif src == "wp_showcase":
-            rendered = _render_showcase_block(data, formatas)
-            if rendered:
-                return rendered
+        rendered = _render_single_entry(entry, formatas, siauras=siauras)
+        if rendered:
+            return rendered
 
     return _render_fallback_block(formatas)
+
+
+def gauti_pilno_puslapio_reklama(leidinio_tipas, pradzia_idx=0):
+    """Sugeneruoja pilną, estetišką A4 „Rėmėjai ir partneriai“ puslapį (2 blokai, be tuščių tarpų)."""
+    pool = _build_rotation_pool(leidinio_tipas)
+    if not pool:
+        return ""
+
+    blocks = []
+    used_indices = set()
+    total = len(pool)
+    for offset in range(total):
+        idx = (pradzia_idx + offset) % total
+        if idx in used_indices:
+            continue
+        rendered = _render_single_entry(pool[idx], "pdf", siauras=False)
+        if rendered:
+            blocks.append(rendered)
+            used_indices.add(idx)
+        if len(blocks) >= 2:
+            break
+
+    if not blocks:
+        return ""
+
+    # Jei liko tik 1 blokas, apačioje pridedame tvarkingą Bernardinai.lt paramos bloką
+    if len(blocks) == 1:
+        blocks.append(_render_smart_house_ad({"kind": "smart_direct"}, "pdf"))
+
+    inner = "\n".join(blocks)
+    return f"""
+    <div style="page-break-before: always; page-break-after: always; padding-top: 8mm; break-inside: avoid; page-break-inside: avoid;">
+        <div style="text-align: center; font-size: 9.5pt; font-weight: bold; letter-spacing: 1.8px; text-transform: uppercase; color: #7a2222; border-bottom: 1.5px solid #e5e0dc; padding-bottom: 6px; margin-bottom: 18px;">
+            Rėmėjai ir partneriai
+        </div>
+        {inner}
+        <div style="text-align: center; margin-top: 18px; font-size: 8.5pt; color: #777777;">
+            Norite reklamuotis „Bernardinai.lt“? Rašykite: <a href="mailto:reklama@bernardinai.lt" style="color: #7a2222; font-weight: bold; text-decoration: none;">reklama@bernardinai.lt</a>
+            &nbsp;&nbsp;|&nbsp;&nbsp;
+            <a href="#turinys" style="color: #7a2222; text-decoration: none;">↑ Grįžti į turinį</a>
+        </div>
+    </div>
+    """
