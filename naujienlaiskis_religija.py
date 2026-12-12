@@ -664,14 +664,14 @@ def rasti_nuotrauka_per_wp_api(post_link):
 
 
 try:
-    from reklamos import gauti_reklamos_bloka
+    from reklamos import gauti_reklamos_bloka, gauti_pilno_puslapio_reklama
 except Exception as e:
     print(
         f"Nepavyko užkrauti reklamos modulio ({e}). Naudojamas standartinis"
         " blokas."
     )
 
-    def gauti_reklamos_bloka(leidinys, vieta_idx=0, formatas="pdf"):
+    def gauti_reklamos_bloka(leidinys, vieta_idx=0, formatas="pdf", siauras=False):
         if formatas == "pdf":
             return """
             <div class="ad-box">
@@ -686,6 +686,9 @@ except Exception as e:
                 <div style="font-size: 13px; color: #666;">Kreipkitės: <a href="mailto:reklama@bernardinai.lt" style="color: #2b5c8f; font-weight: bold; text-decoration: none;">reklama@bernardinai.lt</a></div>
             </div>
             """
+
+    def gauti_pilno_puslapio_reklama(leidinys, pradzia_idx=0):
+        return ""
 
 
 # =========================================================================
@@ -1151,7 +1154,7 @@ html_kodas = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
     .toc-link {{ text-decoration: none; color: #222; display: block; }}
     .toc-author {{ font-size: 9.5pt; color: #666; font-style: italic; font-weight: normal; margin-left: 6px; }}
     .toc-section-title {{ font-size: 14pt; color: {THEME_COLOR}; font-weight: bold; text-transform: uppercase; margin-top: 30px; margin-bottom: 15px; border-bottom: 2px solid {THEME_COLOR}; padding-bottom: 5px; }}
-    .intro-box {{ background-color: #f9f9f9; padding: 30px; border-radius: 8px; border: 1px solid #eaeaea; margin: 35px auto 30px auto; max-width: 500px; text-align: center; }}
+    .intro-box {{ background-color: #f9f9f9; padding: 20px 24px; border-radius: 8px; border: 1px solid #eaeaea; margin: 20px auto; max-width: 500px; text-align: center; break-inside: avoid; page-break-inside: avoid; }}
     .btn-support {{ display: inline-block; background-color: {THEME_COLOR}; color: #FFF; padding: 10px 20px; text-decoration: none; font-weight: bold; border-radius: 4px; margin-top: 15px; }}
     
     .article-columns {{ column-count: 2; column-gap: 30px; text-align: justify; }}
@@ -1265,8 +1268,7 @@ for i, straipsnis in enumerate(pagrindiniai_straipsniai):
     meta_parts.append(f"Publikuota: {straipsnis['date']}")
     meta_eilute = " &nbsp;|&nbsp; ".join(meta_parts)
 
-    html_kodas += (
-        f"""
+    html_kodas += f"""
     <div class="article-page" id="pagrindinis_{i}">
         <div class="article-top-block">
             <div class="article-header">
@@ -1278,14 +1280,12 @@ for i, straipsnis in enumerate(pagrindiniai_straipsniai):
         <div class="article-columns">
             {straipsnis['content']}
         </div>
-        """
-        + gauti_reklamos_bloka("religija", reklamos_indeksas, "pdf")
-        + """
         <div class="back-to-toc"><a href="#turinys">↑ Grįžti į turinį</a></div>
     </div>
     """
-    )
-    reklamos_indeksas += 1
+    if (i + 1) % 2 == 0 or len(pagrindiniai_straipsniai) == 1:
+        html_kodas += gauti_pilno_puslapio_reklama("religija", reklamos_indeksas)
+        reklamos_indeksas += 2
 
 if kiti_straipsniai:
     html_kodas += """
@@ -1303,22 +1303,25 @@ if kiti_straipsniai:
         meta_parts.append(f"Publikuota: {straipsnis['date']}")
         meta_eilute = " &nbsp;|&nbsp; ".join(meta_parts)
 
-        html_kodas += (
-            f"""
+        reklamos_blokas_2 = (
+            gauti_reklamos_bloka("religija", reklamos_indeksas, "pdf", siauras=True)
+            if i % 2 == 1
+            else ""
+        )
+        if reklamos_blokas_2:
+            reklamos_indeksas += 1
+
+        html_kodas += f"""
             <div class="other-article" id="kitas_{i}">
                 <div class="other-article-top-block">
                     <div class="other-article-title">{straipsnis['title']}</div>
                     <div class="other-article-meta">{meta_eilute}</div>
                 </div>
                 {straipsnis['content']}
-                """
-            + gauti_reklamos_bloka("religija", reklamos_indeksas, "pdf")
-            + """
+                {reklamos_blokas_2}
                 <div class="back-to-toc"><a href="#turinys">↑ Grįžti į turinį</a></div>
             </div>
         """
-        )
-        reklamos_indeksas += 1
     html_kodas += """
         </div>
     </div>
