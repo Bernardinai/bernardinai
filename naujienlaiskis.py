@@ -1,14 +1,3 @@
-
-Žinoma — kad „GitHub“ naršyklės redaktorius nebesugadintų Python tarpų ir kad failai nebūtų nukirpti dėl ilgio, atiduodu po vieną **100 % pilną, patikrintą failą**.
-
-Štai pilnas galutinis **`naujienlaiskis.py` (Kultūros savaitraštis)** — jau su:
-* visų autorių išvedimu iš ACF (`formatuoti_autoriu_sarasa`),
-* 1–3 etapų rikiavimu (WP vėliavėlės + GA4 tempas + WP viršelio varnelė),
-* A varianto viršeliu (simetriškos `12mm` paraštės, 0 daugtaškių),
-* rėmėjų / partnerių intarpais po **kiekvieno** pagrindinio straipsnio (tiksli 4 tarpų įtrauka!),
-* `base_url="https://www.bernardinai.lt/"` aktyvioms PDF nuorodoms:
-
-```python
 import argparse
 import base64
 import datetime
