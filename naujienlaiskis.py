@@ -2059,7 +2059,7 @@ for i, straipsnis in enumerate(pagrindiniai_straipsniai):
         <div class="back-to-toc"><a href="#turinys">↑ Grįžti į turinį</a></div>
     </div>
     """
-        html_kodas += gauti_pilno_puslapio_reklama("kultura", reklamos_indeksas)
+html_kodas += gauti_pilno_puslapio_reklama("kultura", reklamos_indeksas)
     reklamos_indeksas += 1
 
 if kiti_straipsniai:
