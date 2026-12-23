@@ -2,9 +2,11 @@ import argparse
 import base64
 import datetime
 from datetime import timedelta
+from html import escape as html_escape
 import io
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -44,6 +46,17 @@ feedparser.USER_AGENT = INTERNAL_USER_AGENT
 MIN_PAGRINDINIAI_STR = int(os.environ.get("MIN_PAGRINDINIAI_STR", "1"))
 MIN_VISO_STR = int(os.environ.get("MIN_VISO_STR", "3"))
 MIN_TEKSTO_ILGIS = int(os.environ.get("MIN_TEKSTO_ILGIS", "200"))
+
+# A4 viršelio nuotraukos kokybės ir proporcijų slenksčiai (galima koreguoti per ENV)
+COVER_MIN_WIDTH = int(os.environ.get("COVER_MIN_WIDTH", "900"))
+COVER_MIN_HEIGHT = int(os.environ.get("COVER_MIN_HEIGHT", "600"))
+COVER_MIN_ASPECT = float(os.environ.get("COVER_MIN_ASPECT", "0.55"))
+COVER_MAX_ASPECT = float(os.environ.get("COVER_MAX_ASPECT", "2.05"))
+
+# Automatinio pakėlimo iš papildomo srauto į „Savaitės svarbiausius“ slenksčiai
+PROMOTE_MIN_SCORE_ENV = os.environ.get("PROMOTE_MIN_SCORE", "").strip()
+PROMOTE_MAX_COUNT = int(os.environ.get("PROMOTE_MAX_COUNT", "2"))
+PROMOTE_MIN_WORDS = int(os.environ.get("PROMOTE_MIN_WORDS", "700"))
 
 
 def kritine_klaida(pranesimas):
@@ -87,7 +100,18 @@ parser.add_argument(
     default="",
     help="WordPress įrašo veiksmas: auto | publish | draft | ne",
 )
+parser.add_argument(
+    "--virselis",
+    default="",
+    help="Pasirinktinis viršelio ir Nr. 1 straipsnio URL arba slug",
+)
 args, _ = parser.parse_known_args()
+
+pasirinktas_virselis_raw = (
+    args.virselis
+    or os.environ.get("LEIDINIO_VIRSELIS_URL", "")
+    or os.environ.get("VIRSELIO_STRAIPSNIS", "")
+).strip()
 
 event_name = os.environ.get("EVENT_NAME", "").strip()
 force_real_legacy = (
@@ -298,13 +322,15 @@ else:
     leidinio_numeris = "Bandomasis"
 
 print("=================================================================")
-print(f"LEIDINYS:               Religijos naujienų ir tikėjimo savaitraštis")
+print("LEIDINYS:               Religijos naujienų ir tikėjimo savaitraštis")
 print(f"PALEIDIMO REŽIMAS:      {paleidimo_rezimas}")
 print(f"LEIDINIO NUMERIS:       {leidinio_numeris}")
 print(f"LEIDINIO DATA:          {leidinio_data} ({today_str})")
 print(f"STRAIPSNIŲ INTERVALAS:  {savaites_laikotarpis}")
 print(f"WORDPRESS PUBLIKAVIMAS: {wp_rezimas}")
 print(f"NAUJIENLAIŠKIS:         {nl_rezimas}")
+if pasirinktas_virselis_raw:
+    print(f"PASIRINKTAS VIRŠELIS:   {pasirinktas_virselis_raw}")
 print("=================================================================")
 
 # =========================================================================
@@ -589,11 +615,14 @@ def parsiusti_ir_patikrinti_nuotrauka(raw_url, kontekstas=""):
 
     galutiniai_baitai = parsiusti_baitai
     mime_type = "image/jpeg"
+    orig_width = 0
+    orig_height = 0
 
     if HAS_PIL:
         try:
             with Image.open(io.BytesIO(parsiusti_baitai)) as im:
                 im.load()
+                orig_width, orig_height = int(im.width), int(im.height)
                 if im.width > 1600:
                     santykis = 1600.0 / float(im.width)
                     naujas_aukstis = max(1, int(im.height * santykis))
@@ -631,13 +660,15 @@ def parsiusti_ir_patikrinti_nuotrauka(raw_url, kontekstas=""):
         "clean_url": clean_url,
         "bytes": galutiniai_baitai,
         "mime": mime_type,
+        "orig_width": orig_width,
+        "orig_height": orig_height,
     }
     nuotrauku_podelis[clean_url] = rezultatas
     return rezultatas
 
 
-def rasti_nuotrauka_per_wp_api(post_link):
-    """Jei RSS įraše nebuvo nuotraukos, bando ją surasti tiesiai per WP REST API pagal slug."""
+def rasti_nuotrauka_per_wp_api(post_link, pirmenybe_pilnai_raiskai=False):
+    """Jei RSS įraše nebuvo nuotraukos (arba buvo tik maža miniatiūra), suranda pilnos raiškos URL per WP REST API."""
     slug = post_link.rstrip("/").split("/")[-1]
     if not slug:
         return ""
@@ -651,13 +682,30 @@ def rasti_nuotrauka_per_wp_api(post_link):
             arr = json.loads(r.read().decode("utf-8"))
             if arr and isinstance(arr, list):
                 p = arr[0]
-                img = isvalyti_img_url(p.get("featured_image_src", ""))
-                if not img:
-                    emb = p.get("_embedded", {})
-                    media = emb.get("wp:featuredmedia", [])
-                    if media and isinstance(media[0], dict):
-                        img = isvalyti_img_url(media[0].get("source_url", ""))
-                return img
+                full_media_url = ""
+                emb = p.get("_embedded", {})
+                media = emb.get("wp:featuredmedia", [])
+                if media and isinstance(media[0], dict):
+                    full_media_url = isvalyti_img_url(
+                        media[0].get("source_url", "")
+                    )
+                    if not full_media_url:
+                        sizes = (
+                            media[0]
+                            .get("media_details", {})
+                            .get("sizes", {})
+                        )
+                        if isinstance(sizes, dict) and isinstance(
+                            sizes.get("full"), dict
+                        ):
+                            full_media_url = isvalyti_img_url(
+                                sizes["full"].get("source_url", "")
+                            )
+
+                feat_src = isvalyti_img_url(p.get("featured_image_src", ""))
+                if pirmenybe_pilnai_raiskai and full_media_url:
+                    return full_media_url
+                return feat_src or full_media_url
     except Exception:
         pass
     return ""
@@ -752,19 +800,85 @@ def konvertuoti_rss_data_lt(entry, kontekstas=""):
     return pub_utc.astimezone(LT_TZ).replace(tzinfo=None)
 
 
+def formatuoti_straipsnio_html_pdf(pradinis_html, is_main=True):
+    """Paruošia straipsnio HTML tekstą PDF stulpeliams (pagrindiniams išima vidines nuotraukas)."""
+    pilnas_tekstas = pradinis_html
+    if is_main:
+        pilnas_tekstas = re.sub(r"<img[^>]*>", "", pilnas_tekstas)
+        pilnas_tekstas = re.sub(
+            r"<figcaption[^>]*>.*?</figcaption>",
+            "",
+            pilnas_tekstas,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        pilnas_tekstas = re.sub(
+            r"<figure[^>]*>\s*</figure>",
+            "",
+            pilnas_tekstas,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        pilnas_tekstas = re.sub(
+            r'<p[^>]*class="[^"]*caption[^"]*"[^>]*>.*?</p>',
+            "",
+            pilnas_tekstas,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        pilnas_tekstas = re.sub(
+            r'<div[^>]*class="[^"]*caption[^"]*"[^>]*>.*?</div>',
+            "",
+            pilnas_tekstas,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+    else:
+        saltinis_match = re.search(
+            r"(?:<p>)?\s*(?:<strong>)?\s*Šaltinis\s*(?:</strong>)?\s*:\s*([^<]+)",
+            pilnas_tekstas,
+            re.IGNORECASE,
+        )
+        if saltinis_match:
+            pilnas_tekstas = pilnas_tekstas.replace(
+                saltinis_match.group(0), ""
+            )
+
+    pilnas_tekstas = re.sub(
+        r"<h([1-6])\b[^>]*>",
+        r'<div class="heading-\1">',
+        pilnas_tekstas,
+        flags=re.IGNORECASE,
+    )
+    pilnas_tekstas = re.sub(
+        r"</h[1-6]>", r"</div>", pilnas_tekstas, flags=re.IGNORECASE
+    )
+    pilnas_tekstas = re.sub(
+        r"(<p[^>]*>)\s*([A-ZĄČĘĖĮŠŲŪŽa-ząčęėįšųūž])",
+        r'\1<span class="drop-cap">\2</span>',
+        pilnas_tekstas,
+        count=1,
+    )
+    return pilnas_tekstas
+
+
 def apdoroti_straipsni(entry, is_main=True):
     link = getattr(entry, "link", "").strip()
     if not link or link == "#":
         kritine_klaida("Rastas straipsnis be nuorodos (link)!")
-
-    if link in matyti_url:
-        return None
 
     raw_title = (
         getattr(entry, "title", "").replace("\n", " ").replace("\r", "").strip()
     )
     if not raw_title:
         kritine_klaida(f"Rastas straipsnis be pavadinimo ({link})!")
+
+    pub_date_obj = konvertuoti_rss_data_lt(entry, raw_title)
+
+    # Pirmiausia tikriname datą, kad seni savaitraščio įrašai nesuktų RSS paieškos per 9 puslapius
+    if pub_date_obj < one_week_ago:
+        return "SENESNIS"
+    if pub_date_obj > today:
+        return None
+
+    if link in matyti_url:
+        return None
 
     title_lower = raw_title.lower()
     if (
@@ -775,13 +889,6 @@ def apdoroti_straipsni(entry, is_main=True):
     ):
         print(f"Praleidžiamas savaitraščio įrašas: {raw_title}")
         return None
-
-    pub_date_obj = konvertuoti_rss_data_lt(entry, raw_title)
-
-    if pub_date_obj > today:
-        return None
-    if pub_date_obj < one_week_ago:
-        return "SENESNIS"
 
     data_lt = (
         f"{pub_date_obj.year} m. {menesiai[pub_date_obj.month - 1]}"
@@ -855,9 +962,9 @@ def apdoroti_straipsni(entry, is_main=True):
     ):
         for enc in entry.enclosures:
             enc_url = enc.get("href") or enc.get("url") or ""
-            if enc.get("type", "").startswith("image/") or enc_url.lower().endswith(
-                (".jpg", ".jpeg", ".png", ".webp")
-            ):
+            if enc.get("type", "").startswith(
+                "image/"
+            ) or enc_url.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
                 tituline_nuotrauka = isvalyti_img_url(enc_url)
                 break
 
@@ -888,60 +995,58 @@ def apdoroti_straipsni(entry, is_main=True):
             f"Straipsnyje „{raw_title}“ trūksta pilno teksto (content:encoded)!"
         )
 
-    pilnas_tekstas = entry.content[0].value
-    grynasis_ilgis = len(re.sub(r"<[^>]+>", "", pilnas_tekstas).strip())
+    pradinis_html = entry.content[0].value
+    grynasis_ilgis = len(re.sub(r"<[^>]+>", "", pradinis_html).strip())
     if grynasis_ilgis < MIN_TEKSTO_ILGIS:
         kritine_klaida(
             f"Straipsnio „{raw_title}“ tekstas neįprastai trumpas arba"
             f" nukirptas ({grynasis_ilgis} simb.)!"
         )
 
-    if is_main:
-        pilnas_tekstas = re.sub(r"<img[^>]*>", "", pilnas_tekstas)
-        pilnas_tekstas = re.sub(
-            r"<figcaption[^>]*>.*?</figcaption>",
-            "",
-            pilnas_tekstas,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        pilnas_tekstas = re.sub(
-            r'<p[^>]*class="[^"]*caption[^"]*"[^>]*>.*?</p>',
-            "",
-            pilnas_tekstas,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        pilnas_tekstas = re.sub(
-            r'<div[^>]*class="[^"]*caption[^"]*"[^>]*>.*?</div>',
-            "",
-            pilnas_tekstas,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-    else:
-        saltinis_match = re.search(
-            r"(?:<p>)?\s*(?:<strong>)?\s*Šaltinis\s*(?:</strong>)?\s*:\s*([^<]+)",
-            pilnas_tekstas,
-            re.IGNORECASE,
-        )
-        if saltinis_match:
-            saltinis = saltinis_match.group(1).strip()
-            pilnas_tekstas = pilnas_tekstas.replace(
-                saltinis_match.group(0), ""
-            )
+    saltinis_match = re.search(
+        r"(?:<p>)?\s*(?:<strong>)?\s*Šaltinis\s*(?:</strong>)?\s*:\s*([^<]+)",
+        pradinis_html,
+        re.IGNORECASE,
+    )
+    if saltinis_match and not is_main:
+        saltinis = saltinis_match.group(1).strip()
 
-    pilnas_tekstas = re.sub(
-        r"<h([1-6])\b[^>]*>",
-        r'<div class="heading-\1">',
-        pilnas_tekstas,
-        flags=re.IGNORECASE,
+    # Surenkame RSS kategorijas ir žymas svarbos vertinimui
+    rss_kategorijos = []
+    if hasattr(entry, "tags") and entry.tags:
+        for t_obj in entry.tags:
+            if isinstance(t_obj, dict):
+                term_val = (
+                    t_obj.get("term") or t_obj.get("label") or ""
+                ).strip()
+            else:
+                term_val = (
+                    getattr(t_obj, "term", "") or getattr(t_obj, "label", "")
+                ).strip()
+            if term_val:
+                rss_kategorijos.append(term_val)
+
+    # Analitiniai teksto rodikliai (be nuotraukų parašų ir HTML žymų)
+    analizes_html = re.sub(
+        r"<figcaption[^>]*>.*?</figcaption>",
+        " ",
+        pradinis_html,
+        flags=re.IGNORECASE | re.DOTALL,
     )
-    pilnas_tekstas = re.sub(
-        r"</h[1-6]>", r"</div>", pilnas_tekstas, flags=re.IGNORECASE
+    paantrasciu_sk = len(
+        re.findall(r"<h[2-4]\b[^>]*>", analizes_html, flags=re.IGNORECASE)
     )
-    pilnas_tekstas = re.sub(
-        r"(<p[^>]*>)\s*([A-ZĄČĘĖĮŠŲŪŽa-ząčęėįšųūž])",
-        r'\1<span class="drop-cap">\2</span>',
-        pilnas_tekstas,
-        count=1,
+    dialogo_pastraipu_sk = len(
+        re.findall(
+            r"<p[^>]*>\s*(?:<[^>]+>\s*)*[–—\-]\s*[A-ZĄČĘĖĮŠŲŪŽ„\"]",
+            analizes_html,
+        )
+    )
+    grynasis_tekstas = re.sub(r"<[^>]+>", " ", analizes_html)
+    zodziu_sk = len(re.findall(r"\w+", grynasis_tekstas, flags=re.UNICODE))
+
+    pilnas_tekstas = formatuoti_straipsnio_html_pdf(
+        pradinis_html, is_main=is_main
     )
 
     matyti_url.add(link)
@@ -954,7 +1059,12 @@ def apdoroti_straipsni(entry, is_main=True):
         "image": tituline_nuotrauka,
         "excerpt": izanga_clean,
         "content": pilnas_tekstas,
+        "raw_html": pradinis_html,
         "link": link,
+        "rss_categories": rss_kategorijos,
+        "word_count": zodziu_sk,
+        "heading_count": paantrasciu_sk,
+        "dialogue_count": dialogo_pastraipu_sk,
     }
 
 
@@ -1025,8 +1135,187 @@ surinkti_srauto_straipsnius(
     "mailerlite-religija-visi", False, kiti_straipsniai
 )
 
-pagrindiniai_straipsniai.sort(key=lambda x: x["pub_date_obj"])
-kiti_straipsniai.sort(key=lambda x: x["pub_date_obj"])
+# =========================================================================
+# WP REDAKCINIAI SIGNALAI, GA4 SKAITOMUMAS IR SVARBOS RIKIAVIMAS
+# =========================================================================
+BENDRINIAI_ARBA_AGENTURU_AUTORIAI = {
+    "admin",
+    "bernardinai.lt",
+    "redakcija",
+    "elta",
+    "bns",
+    "lrt.lt",
+    "lrt",
+    "vatican news",
+    "pranešimas spaudai",
+    "pranešimas žiniasklaidai",
+}
+
+REKLAMOS_IR_ANONSU_ZYMOS = (
+    "užsakomasis turinys",
+    "partnerių turinys",
+    "partnerio turinys",
+    "pranešimas spaudai",
+    "pranešimas žiniasklaidai",
+    "reklama",
+    "anonsai",
+    "afiša",
+    "afisa",
+)
+
+KASDIENIO_MALDOS_ZYMOS = (
+    "evangelijos komentaras",
+    "dienos šventasis",
+    "diena su dievu",
+)
+
+TRUMPO_ANONSO_ANTRASTES_RE = re.compile(
+    r"\b(?:tvarkaraštis|kviečia\s+į|atidaroma\s+paroda|vyks\s+koncertas|skelbia\s+programą)\b",
+    re.IGNORECASE,
+)
+
+POKALBIO_ANTRASTES_RE = re.compile(
+    r"(?:\b(?:interviu|pokalbis|kalbina|dialogai)\b|[„\"].{8,}[“\"])",
+    re.IGNORECASE,
+)
+
+WP_MINIATIUROS_GALUNE_RE = re.compile(
+    r"-(\d{2,4})x(\d{2,4})(?=\.(?:jpg|jpeg|png|webp)(?:\?|$))",
+    re.IGNORECASE,
+)
+
+
+def isskirti_straipsnio_slug(url_arba_slug):
+    """Iš pilno URL arba trumpo pavadinimo išskiria švarų straipsnio slug palyginimui."""
+    if not url_arba_slug:
+        return ""
+    s = urllib.parse.unquote(url_arba_slug.strip())
+    s = s.split("?")[0].split("#")[0].strip().strip("/")
+    if not s:
+        return ""
+    return s.split("/")[-1].strip().lower()
+
+
+def gauti_wp_svarbos_signalus(straipsniu_sarasas):
+    """
+    Paketinėmis autorizuotomis REST užklausomis surenka brn_newsletter_signals
+    laukus iš WordPress. Jei API nepasiekiamas – grąžina {} ir saugiai tęsia pagal RSS.
+    """
+    if not (wp_user and wp_pass):
+        print(
+            ">>> ĮSPĖJIMAS: WP_USERNAME/WP_APP_PASSWORD nenurodyti –"
+            " praleidžiami WP redakciniai ir GA4 signalai."
+        )
+        return {}
+
+    slugs = []
+    matyti_slugs = set()
+    for s_it in straipsniu_sarasas:
+        sl = isskirti_straipsnio_slug(s_it.get("link", ""))
+        if sl and sl not in matyti_slugs:
+            matyti_slugs.add(sl)
+            slugs.append(sl)
+
+    if not slugs:
+        return {}
+
+    rezultatas = {}
+    for idx_start in range(0, len(slugs), 25):
+        paketas = slugs[idx_start : idx_start + 25]
+        slug_csv = ",".join(urllib.parse.quote(sl, safe="") for sl in paketas)
+        api_u = (
+            "https://www.bernardinai.lt/wp-json/wp/v2/posts"
+            f"?slug={slug_csv}&per_page=50&_fields=slug,brn_newsletter_signals"
+        )
+        try:
+            req = urllib.request.Request(api_u, headers=wp_headers)
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                rows = json.loads(resp.read().decode("utf-8"))
+                if isinstance(rows, list):
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        r_slug = isskirti_straipsnio_slug(row.get("slug", ""))
+                        sig = row.get("brn_newsletter_signals")
+                        if r_slug and isinstance(sig, dict):
+                            rezultatas[r_slug] = sig
+        except Exception as e:
+            print(
+                f">>> ĮSPĖJIMAS: Nepavyko nuskaityti WP REST signalų paketui"
+                f" ({e}) – tęsiama su RSS rikiavimu."
+            )
+
+    print(
+        f">>> WP REST redakciniai + GA4 signalai gauti"
+        f" {len(rezultatas)}/{len(slugs)} straipsniams."
+    )
+    return rezultatas
+
+
+# Jei redaktorius per --virselis / LEIDINIO_VIRSELIS_URL nurodė konkretų straipsnį – surandame jį
+if pasirinktas_virselis_raw:
+    tikslinis_slug = isskirti_straipsnio_slug(pasirinktas_virselis_raw)
+    rastas_pagrindiniuose = None
+    for s_it in pagrindiniai_straipsniai:
+        if isskirti_straipsnio_slug(s_it["link"]) == tikslinis_slug:
+            s_it["manual_cover"] = True
+            rastas_pagrindiniuose = s_it
+            break
+
+    if not rastas_pagrindiniuose:
+        for idx_k, s_it in enumerate(kiti_straipsniai):
+            if isskirti_straipsnio_slug(s_it["link"]) == tikslinis_slug:
+                perkeliamas = kiti_straipsniai.pop(idx_k)
+                perkeliamas["content"] = formatuoti_straipsnio_html_pdf(
+                    perkeliamas["raw_html"], is_main=True
+                )
+                perkeliamas["manual_cover"] = True
+                pagrindiniai_straipsniai.insert(0, perkeliamas)
+                rastas_pagrindiniuose = perkeliamas
+                print(
+                    f">>> Pasirinktas viršelio straipsnis „{perkeliamas['title']}“"
+                    " perkeltas iš papildomo srauto į „Savaitės svarbiausius“."
+                )
+                break
+
+    if not rastas_pagrindiniuose:
+        galimi_slugs = ", ".join(
+            isskirti_straipsnio_slug(x["link"])
+            for x in (pagrindiniai_straipsniai + kiti_straipsniai)[:12]
+        )
+        kritine_klaida(
+            f"Nurodytas viršelio straipsnis ('{pasirinktas_virselis_raw}')"
+            " nerastas šios savaitės religijos srautuose! Patikrinkite adresą."
+            f" Galimi šios savaitės straipsniai: {galimi_slugs}"
+        )
+
+# Nuskaitome WP redakcines vėliavėles ir GA4 skaitomumą visiems savaitės tekstams
+wp_signals_map = gauti_wp_svarbos_signalus(
+    pagrindiniai_straipsniai + kiti_straipsniai
+)
+turi_wp_signalus = len(wp_signals_map) > 0
+
+for s_it in pagrindiniai_straipsniai + kiti_straipsniai:
+    sl = isskirti_straipsnio_slug(s_it["link"])
+    sig = wp_signals_map.get(sl)
+    if isinstance(sig, dict):
+        s_it["wp_signals"] = sig
+        if sig.get("manual_cover_religija"):
+            s_it["wp_manual_cover"] = True
+
+# Jei WordPress redaktoriuje pažymėta varnelė „Religijos savaitraščio viršelis (Nr. 1)“ antrajame sraute – pakeliame į pagrindinius
+if not pasirinktas_virselis_raw:
+    for idx_k in range(len(kiti_straipsniai) - 1, -1, -1):
+        if kiti_straipsniai[idx_k].get("wp_manual_cover"):
+            perkeliamas = kiti_straipsniai.pop(idx_k)
+            perkeliamas["content"] = formatuoti_straipsnio_html_pdf(
+                perkeliamas["raw_html"], is_main=True
+            )
+            pagrindiniai_straipsniai.insert(0, perkeliamas)
+            print(
+                f">>> WordPress Religijos viršelio varnele pažymėtas straipsnis"
+                f" „{perkeliamas['title']}“ perkeltas į „Savaitės svarbiausius“."
+            )
 
 viso_straipsniu = len(pagrindiniai_straipsniai) + len(kiti_straipsniai)
 print(
@@ -1052,24 +1341,58 @@ if viso_straipsniu < MIN_VISO_STR:
 # =========================================================================
 print("Tikrinamos ir parsiunčiamos visos leidinio nuotraukos...")
 
+pagrindiniu_nuorodos = {x["link"] for x in pagrindiniai_straipsniai}
 visi_straipsniai = pagrindiniai_straipsniai + kiti_straipsniai
+
 for str_item in visi_straipsniai:
+    yra_pagrindinis = str_item["link"] in pagrindiniu_nuorodos
+
     if not str_item.get("image"):
-        rastas = rasti_nuotrauka_per_wp_api(str_item["link"])
+        rastas = rasti_nuotrauka_per_wp_api(
+            str_item["link"], pirmenybe_pilnai_raiskai=yra_pagrindinis
+        )
         if rastas:
             str_item["image"] = rastas
         else:
             kritine_klaida(
                 f"Straipsnis „{str_item['title']}“ neturi titulinės nuotraukos!"
             )
+    elif yra_pagrindinis:
+        m_thumb = WP_MINIATIUROS_GALUNE_RE.search(str_item["image"])
+        if m_thumb and int(m_thumb.group(1)) < 1000:
+            pilna_nuotr = rasti_nuotrauka_per_wp_api(
+                str_item["link"], pirmenybe_pilnai_raiskai=True
+            )
+            if pilna_nuotr:
+                str_item["image"] = pilna_nuotr
 
     img_info = parsiusti_ir_patikrinti_nuotrauka(
         str_item["image"], kontekstas=f"Straipsnis: {str_item['title']}"
     )
+
+    if (
+        yra_pagrindinis
+        and HAS_PIL
+        and 0 < img_info.get("orig_width", 0) < COVER_MIN_WIDTH
+    ):
+        pilna_nuotr = rasti_nuotrauka_per_wp_api(
+            str_item["link"], pirmenybe_pilnai_raiskai=True
+        )
+        if pilna_nuotr and isvalyti_img_url(pilna_nuotr) != img_info["clean_url"]:
+            kita_info = parsiusti_ir_patikrinti_nuotrauka(
+                pilna_nuotr,
+                kontekstas=f"Pilna straipsnio nuotrauka: {str_item['title']}",
+            )
+            if kita_info.get("orig_width", 0) > img_info.get("orig_width", 0):
+                str_item["image"] = pilna_nuotr
+                img_info = kita_info
+
     str_item["pdf_image_src"] = img_info["data_uri"]
     str_item["email_image_url"] = img_info["email_url"]
     str_item["raw_image_bytes"] = img_info["bytes"]
     str_item["raw_image_mime"] = img_info["mime"]
+    str_item["img_width"] = img_info.get("orig_width", 0)
+    str_item["img_height"] = img_info.get("orig_height", 0)
 
     def pakeisti_vidini_img(match):
         pilna_zyma = match.group(0)
@@ -1103,22 +1426,452 @@ for str_item in visi_straipsniai:
             flags=re.I,
         )
 
-cover_article = pagrindiniai_straipsniai[-1]
+
+def apskaiciuoti_straipsnio_svarba(str_item):
+    """
+    Įvertina straipsnio žurnalinį svorį Religijos savaitraščiui:
+    WP redakcinės vėliavėlės + autorystė ir apimtis + GA4 tempas per valandą + nuotraukos raiška.
+    """
+    balas = 0
+    priezastys = []
+
+    wp_sig = str_item.get("wp_signals") or {}
+    autorius_low = str_item.get("author", "").strip().lower()
+    saltinis_low = str_item.get("source", "").strip().lower()
+    antraste = str_item.get("title", "").strip()
+    antraste_low = antraste.lower()
+    kategorijos_low = [
+        c.strip().lower() for c in str_item.get("rss_categories", []) if c
+    ]
+    raw_html_low = str_item.get("raw_html", "").lower()
+
+    yra_uzsakomasis_wp = bool(wp_sig.get("is_sponsored"))
+    yra_afisa_wp = bool(wp_sig.get("is_poster"))
+    yra_kasdienis_dwg = bool(wp_sig.get("is_daily_devotion")) or any(
+        any(z in kat for z in KASDIENIO_MALDOS_ZYMOS) for kat in kategorijos_low
+    )
+
+    yra_reklama_ar_anonsas = (
+        yra_uzsakomasis_wp
+        or any(z in saltinis_low for z in REKLAMOS_IR_ANONSU_ZYMOS)
+        or any(
+            any(z in kat for z in REKLAMOS_IR_ANONSU_ZYMOS)
+            for kat in kategorijos_low
+        )
+        or "pranešimas spaudai" in antraste_low
+        or "pranešimas žiniasklaidai" in antraste_low
+        or "užsakomasis turinys" in raw_html_low
+        or "partnerių turinys" in raw_html_low
+    )
+
+    # 1. WordPress redakcinės vėliavėlės
+    if not yra_reklama_ar_anonsas and not yra_afisa_wp:
+        if wp_sig.get("show_in_main_posts"):
+            balas += 22
+            priezastys.append("WP:Viršiniai")
+        if wp_sig.get("show_on_homepage"):
+            balas += 10
+            priezastys.append("WP:Titulinis")
+        if wp_sig.get("show_in_newest_posts"):
+            balas += 6
+            priezastys.append("WP:Aktualu")
+
+    # 2. Autorystė ir šaltinio originalumas
+    if (
+        autorius_low
+        and autorius_low not in BENDRINIAI_ARBA_AGENTURU_AUTORIAI
+        and not yra_reklama_ar_anonsas
+    ):
+        balas += 30
+        priezastys.append("autorinis")
+        if " ir " in autorius_low or "," in autorius_low:
+            balas += 4
+
+    if saltinis_low == "bernardinai.lt" and not yra_reklama_ar_anonsas:
+        balas += 15
+    elif any(ag in saltinis_low for ag in ("elta", "bns", "pranešimas")):
+        balas -= 25
+
+    # 3. Teksto apimtis ir struktūra
+    zodziu_sk = int(str_item.get("word_count", 0))
+    if zodziu_sk >= 1300:
+        balas += 35
+    elif zodziu_sk >= 900:
+        balas += 27
+    elif zodziu_sk >= 600:
+        balas += 18
+    elif zodziu_sk >= 350:
+        balas += 9
+    priezastys.append(f"{zodziu_sk} ž.")
+
+    if int(str_item.get("heading_count", 0)) >= 2:
+        balas += 6
+        priezastys.append("paantraštės")
+
+    # 4. Žanro požymiai (Dialogai, interviu, pokalbiai)
+    yra_dialogai = bool(wp_sig.get("is_dialogai")) or any(
+        "dialog" in kat for kat in kategorijos_low
+    )
+    yra_pokalbis = (
+        yra_dialogai
+        or int(str_item.get("dialogue_count", 0)) >= 4
+        or bool(POKALBIO_ANTRASTES_RE.search(antraste))
+    )
+    if yra_pokalbis and not yra_reklama_ar_anonsas:
+        balas += 12 if yra_dialogai else 8
+        priezastys.append("dialogai" if yra_dialogai else "pokalbis/citata")
+
+    # 5. GA4 skaitomumo tempas per valandą (papildomas balas iki +16 tšk.)
+    ga4_views = max(
+        int(wp_sig.get("ga4_views_7d", 0) or 0),
+        int(wp_sig.get("most_read", 0) or 0),
+    )
+    if ga4_views > 0 and not yra_reklama_ar_anonsas and not yra_afisa_wp:
+        valandos = max(
+            6.0,
+            (today - str_item["pub_date_obj"]).total_seconds() / 3600.0,
+        )
+        per_val = ga4_views / valandos
+        ga4_balas = min(16, int(round(math.log1p(per_val) * 3.5)))
+        if ga4_balas > 0:
+            balas += ga4_balas
+            priezastys.append(
+                f"GA4:{ga4_views} ({per_val:.1f}/val., +{ga4_balas})"
+            )
+
+    # 6. Pranešimų spaudai, reklamų, Afišos ir kasdienių „Diena su Dievu“ tekstų korekcija
+    if yra_reklama_ar_anonsas:
+        balas -= 40
+        priezastys.append("WP:užsakomasis" if yra_uzsakomasis_wp else "anonsas/reklama")
+    elif yra_afisa_wp:
+        balas -= 28
+        priezastys.append("WP:Afiša")
+    elif yra_kasdienis_dwg:
+        balas -= 18
+        priezastys.append("Diena su Dievu")
+    elif zodziu_sk < 450 and TRUMPO_ANONSO_ANTRASTES_RE.search(antraste):
+        balas -= 12
+        priezastys.append("trumpas kvietimas")
+
+    # 7. Titulinės nuotraukos raiška
+    img_w = int(str_item.get("img_width", 0))
+    img_h = int(str_item.get("img_height", 0))
+    if img_w >= 1200 and img_h >= 750:
+        balas += 5
+        priezastys.append(f"{img_w}x{img_h}")
+    elif (0 < img_w < 750) or (0 < img_h < 450):
+        balas -= 6
+        priezastys.append(f"maža nuotr. {img_w}x{img_h}")
+    elif img_w > 0 and img_h > 0:
+        priezastys.append(f"{img_w}x{img_h}")
+
+    if str_item.get("manual_cover"):
+        priezastys.insert(0, "RANKINIS VIRŠELIS (GitHub)")
+    elif str_item.get("wp_manual_cover"):
+        priezastys.insert(0, "RANKINIS VIRŠELIS (WP)")
+    if str_item.get("promoted_from_secondary"):
+        priezastys.append("pakeltas iš papildomo")
+
+    str_item["is_promo"] = yra_reklama_ar_anonsas
+    str_item["is_poster"] = yra_afisa_wp
+    str_item["is_daily_devotion"] = yra_kasdienis_dwg
+    str_item["importance_score"] = balas
+    str_item["score_reasons"] = priezastys
+    return balas
+
+
+def ar_nuotrauka_tinka_a4_virseliui(str_item):
+    """Patikrina, ar straipsnio iliustracija pakankamai ryški ir proporcinga A4 viršeliui."""
+    if str_item.get("is_promo"):
+        return False, "reklaminis arba anonsinis įrašas"
+    if str_item.get("is_poster"):
+        return False, "Afišos renginio skelbimas"
+    img_w = int(str_item.get("img_width", 0))
+    img_h = int(str_item.get("img_height", 0))
+    if not HAS_PIL or img_w <= 0 or img_h <= 0:
+        return True, "matmenys netikrinti (be Pillow)"
+    santykis = img_w / float(img_h)
+    if img_w < COVER_MIN_WIDTH or img_h < COVER_MIN_HEIGHT:
+        return (
+            False,
+            f"per maža raiška A4 viršeliui ({img_w}x{img_h}, rekomenduojama"
+            f" bent {COVER_MIN_WIDTH}x{COVER_MIN_HEIGHT})",
+        )
+    if santykis > COVER_MAX_ASPECT or santykis < COVER_MIN_ASPECT:
+        return (
+            False,
+            f"A4 formatui per siauros proporcijos ({img_w}x{img_h}, santykis"
+            f" {santykis:.2f})",
+        )
+    return (
+        True,
+        f"tinkama A4 viršeliui ({img_w}x{img_h}, santykis {santykis:.2f})",
+    )
+
+
+def virselio_prioritetas(str_item):
+    if str_item.get("manual_cover"):
+        return 2
+    if str_item.get("wp_manual_cover"):
+        return 1
+    return 0
+
+
+for str_item in pagrindiniai_straipsniai:
+    apskaiciuoti_straipsnio_svarba(str_item)
+for str_item in kiti_straipsniai:
+    apskaiciuoti_straipsnio_svarba(str_item)
+
+pagrindiniai_straipsniai.sort(
+    key=lambda x: (
+        virselio_prioritetas(x),
+        x["importance_score"],
+        x["pub_date_obj"],
+    ),
+    reverse=True,
+)
+kiti_straipsniai.sort(
+    key=lambda x: (x["importance_score"], x["pub_date_obj"]),
+    reverse=True,
+)
+
+# Automatinis ryškiausių originalių Bernardinai.lt religijos tekstų pakėlimas iš antrojo srauto
+promote_min_score_eff = (
+    int(PROMOTE_MIN_SCORE_ENV)
+    if PROMOTE_MIN_SCORE_ENV.isdigit()
+    else (88 if turi_wp_signalus else 76)
+)
+pakelti_straipsniai = []
+likusieji_kiti = []
+for s_it in kiti_straipsniai:
+    if (
+        len(pakelti_straipsniai) < PROMOTE_MAX_COUNT
+        and not s_it.get("is_promo")
+        and not s_it.get("is_poster")
+        and not s_it.get("is_daily_devotion")
+        and s_it.get("source", "").strip().lower() == "bernardinai.lt"
+        and s_it.get("importance_score", 0) >= promote_min_score_eff
+        and int(s_it.get("word_count", 0)) >= PROMOTE_MIN_WORDS
+        and s_it.get("author", "").strip().lower()
+        not in BENDRINIAI_ARBA_AGENTURU_AUTORIAI
+    ):
+        s_it["content"] = formatuoti_straipsnio_html_pdf(
+            s_it["raw_html"], is_main=True
+        )
+        if HAS_PIL and 0 < int(s_it.get("img_width", 0)) < COVER_MIN_WIDTH:
+            pilna_nuotr = rasti_nuotrauka_per_wp_api(
+                s_it["link"], pirmenybe_pilnai_raiskai=True
+            )
+            if pilna_nuotr and isvalyti_img_url(pilna_nuotr) != isvalyti_img_url(
+                s_it.get("image", "")
+            ):
+                kita_info = parsiusti_ir_patikrinti_nuotrauka(
+                    pilna_nuotr,
+                    kontekstas=f"Pakelto straipsnio nuotrauka: {s_it['title']}",
+                )
+                if kita_info.get("orig_width", 0) > int(
+                    s_it.get("img_width", 0)
+                ):
+                    s_it["image"] = pilna_nuotr
+                    s_it["pdf_image_src"] = kita_info["data_uri"]
+                    s_it["email_image_url"] = kita_info["email_url"]
+                    s_it["raw_image_bytes"] = kita_info["bytes"]
+                    s_it["raw_image_mime"] = kita_info["mime"]
+                    s_it["img_width"] = kita_info.get("orig_width", 0)
+                    s_it["img_height"] = kita_info.get("orig_height", 0)
+        s_it["promoted_from_secondary"] = True
+        apskaiciuoti_straipsnio_svarba(s_it)
+        pakelti_straipsniai.append(s_it)
+    else:
+        likusieji_kiti.append(s_it)
+
+if pakelti_straipsniai:
+    kiti_straipsniai = likusieji_kiti
+    pagrindiniai_straipsniai.extend(pakelti_straipsniai)
+    pagrindiniai_straipsniai.sort(
+        key=lambda x: (
+            virselio_prioritetas(x),
+            x["importance_score"],
+            x["pub_date_obj"],
+        ),
+        reverse=True,
+    )
+    print(
+        f">>> Į „Savaitės svarbiausius“ automatiškai pakelta"
+        f" {len(pakelti_straipsniai)} str. iš papildomo srauto (slenkstis"
+        f" >= {promote_min_score_eff} tšk.)."
+    )
+
+print("-----------------------------------------------------------------")
+print("SAVAITĖS SVARBIAUSI (Religija – rikiavimas pagal svarbą):")
+for idx_s, s_it in enumerate(pagrindiniai_straipsniai, 1):
+    riez_txt = ", ".join(s_it.get("score_reasons", []))
+    print(
+        f"  #{idx_s} [{s_it['importance_score']:3d} tšk.]"
+        f" {s_it['author']} — {s_it['title']} ({riez_txt})"
+    )
+if kiti_straipsniai:
+    print(
+        f"KITI SAVAITĖS TEKSTAI ({len(kiti_straipsniai)} str., surikiuoti"
+        " mažėjančia svarba):"
+    )
+    for idx_k, s_it in enumerate(kiti_straipsniai[:5], 1):
+        riez_txt = ", ".join(s_it.get("score_reasons", []))
+        print(
+            f"  #{idx_k} [{s_it['importance_score']:3d} tšk.]"
+            f" {s_it['author']} — {s_it['title']} ({riez_txt})"
+        )
+print("-----------------------------------------------------------------")
+
+# Parenkame viršelio nuotrauką: rankinis pasirinkimas (GitHub arba WP Religijos varnelė),
+# arba pagal nutylėjimą iš Nr. 1 svarbiausio straipsnio su A4 kokybės filtru.
+cover_article = None
+cover_parinkimo_pastaba = ""
+
+if virselio_prioritetas(pagrindiniai_straipsniai[0]) > 0:
+    cover_article = pagrindiniai_straipsniai[0]
+    tinka_a4, a4_info = ar_nuotrauka_tinka_a4_virseliui(cover_article)
+    salt_lbl = (
+        "GitHub parametras"
+        if cover_article.get("manual_cover")
+        else "WordPress redaktoriaus varnelė"
+    )
+    cover_parinkimo_pastaba = f"rankinis pasirinkimas – {salt_lbl} ({a4_info})"
+    if not tinka_a4:
+        print(
+            f">>> ĮSPĖJIMAS: rankiniu būdu parinkto viršelio nuotrauka:"
+            f" {a4_info}."
+        )
+else:
+    for idx_c, kand in enumerate(pagrindiniai_straipsniai, 1):
+        tinka_a4, a4_info = ar_nuotrauka_tinka_a4_virseliui(kand)
+        if tinka_a4:
+            cover_article = kand
+            if idx_c == 1:
+                cover_parinkimo_pastaba = (
+                    f"Nr. 1 svarbiausias straipsnis ({a4_info})"
+                )
+            else:
+                _, nr1_priezastis = ar_nuotrauka_tinka_a4_virseliui(
+                    pagrindiniai_straipsniai[0]
+                )
+                cover_parinkimo_pastaba = (
+                    f"paimta Nr. {idx_c} straipsnio iliustracija ({a4_info}),"
+                    f" nes Nr. 1 nuotrauka buvo {nr1_priezastis} (pats Nr. 1"
+                    " tekstas lieka pirmoje leidinio vietoje)"
+                )
+            break
+
+    if cover_article is None:
+        ne_reklaminiai = [
+            x
+            for x in pagrindiniai_straipsniai
+            if not x.get("is_promo") and not x.get("is_poster")
+        ] or pagrindiniai_straipsniai
+        cover_article = max(
+            ne_reklaminiai,
+            key=lambda x: (
+                min(
+                    int(x.get("img_height", 0)),
+                    int(int(x.get("img_width", 0)) / 0.707),
+                ),
+                x.get("importance_score", 0),
+            ),
+        )
+        cover_parinkimo_pastaba = (
+            "atsarginis didžiausios turimos raiškos pasirinkimas"
+            f" ({cover_article.get('img_width', 0)}x{cover_article.get('img_height', 0)})"
+        )
+
 cover_bg_data_uri = cover_article["pdf_image_src"]
 cover_article_title = cover_article["title"]
 cover_raw_bytes = cover_article["raw_image_bytes"]
 cover_raw_mime = cover_article["raw_image_mime"]
 
 print(
+    f">>> VIRŠELIO ILIUSTRACIJA: „{cover_article_title}“"
+    f" — {cover_parinkimo_pastaba}"
+)
+print(
     f">>> Visos nuotraukos ({len(nuotrauku_podelis)} unikalios) sėkmingai"
     " patikrintos ir paruoštos!"
 )
 
 # =========================================================================
-# PDF HTML FORMAVIMAS IR GENERAVIMAS
+# PDF HTML FORMAVIMAS IR GENERAVIMAS (A VARIANTAS – ŽURNALINIS VIRŠELIS BE DAUGTAŠKIŲ)
 # =========================================================================
 reklamos_indeksas = 0
 THEME_COLOR = "#2b5c8f"
+
+virselio_kandidatai = [cover_article]
+for s_it in pagrindiniai_straipsniai:
+    if (
+        s_it["link"] != cover_article["link"]
+        and not s_it.get("is_promo")
+        and not s_it.get("is_poster")
+    ):
+        virselio_kandidatai.append(s_it)
+    if len(virselio_kandidatai) >= 3:
+        break
+
+if len(virselio_kandidatai) < 3:
+    for s_it in pagrindiniai_straipsniai:
+        if s_it["link"] not in {x["link"] for x in virselio_kandidatai}:
+            virselio_kandidatai.append(s_it)
+        if len(virselio_kandidatai) >= 3:
+            break
+
+lead_str = virselio_kandidatai[0]
+lead_aut = html_escape(lead_str.get("author", "").strip())
+lead_tit = html_escape(re.sub(r"\s+", " ", lead_str.get("title", "")).strip())
+lead_eyebrow = (
+    f"VIRŠELIO TEMA &nbsp;•&nbsp; {lead_aut}" if lead_aut else "VIRŠELIO TEMA"
+)
+
+antriniai_anonsai_html = ""
+antriniai_str = virselio_kandidatai[1:3]
+if len(antriniai_str) == 2:
+    c1_aut = html_escape(antriniai_str[0].get("author", "").strip())
+    c1_tit = html_escape(
+        re.sub(r"\s+", " ", antriniai_str[0].get("title", "")).strip()
+    )
+    c2_aut = html_escape(antriniai_str[1].get("author", "").strip())
+    c2_tit = html_escape(
+        re.sub(r"\s+", " ", antriniai_str[1].get("title", "")).strip()
+    )
+    antriniai_anonsai_html = f"""
+        <div class="cover-sub-label">Taip pat šiame numeryje</div>
+        <table class="cover-sub-table" cellpadding="0" cellspacing="0">
+            <tr>
+                <td class="cover-sub-cell cover-sub-cell-left">
+                    {f'<div class="cover-sub-author">{c1_aut}</div>' if c1_aut else ''}
+                    <div class="cover-sub-title">{c1_tit}</div>
+                </td>
+                <td class="cover-sub-cell cover-sub-cell-right">
+                    {f'<div class="cover-sub-author">{c2_aut}</div>' if c2_aut else ''}
+                    <div class="cover-sub-title">{c2_tit}</div>
+                </td>
+            </tr>
+        </table>
+    """
+elif len(antriniai_str) == 1:
+    c1_aut = html_escape(antriniai_str[0].get("author", "").strip())
+    c1_tit = html_escape(
+        re.sub(r"\s+", " ", antriniai_str[0].get("title", "")).strip()
+    )
+    antriniai_anonsai_html = f"""
+        <div class="cover-sub-label">Taip pat šiame numeryje</div>
+        <div class="cover-sub-single">
+            {f'<div class="cover-sub-author">{c1_aut}</div>' if c1_aut else ''}
+            <div class="cover-sub-title">{c1_tit}</div>
+        </div>
+    """
+
+virselio_anonsai_html = f"""
+    <div class="cover-lead-eyebrow">{lead_eyebrow}</div>
+    <div class="cover-lead-title">{lead_tit}</div>
+    {antriniai_anonsai_html}
+"""
 
 html_kodas = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <style>
@@ -1133,19 +1886,28 @@ html_kodas = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
     html, body {{ margin: 0; padding: 0; }}
     body {{ font-family: 'Georgia', serif; color: #222; line-height: 1.6; font-size: 11pt; }}
     
-    .cover-page {{ page: cover; position: relative; width: 210mm; height: 297mm; background-color: #1a1a1a; overflow: hidden; }}
-    .bg-img {{ position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; }}
-    .gradient-overlay {{ position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.02) 25%, rgba(0,0,0,0.08) 40%, rgba(0,0,0,0.22) 55%, rgba(0,0,0,0.48) 70%, rgba(0,0,0,0.76) 84%, rgba(0,0,0,0.92) 93%, rgba(12,12,12,0.98) 100%); z-index: 2; }}
+    .cover-page {{ page: cover; position: relative; width: 210mm; height: 297mm; background-color: #10151c; overflow: hidden; }}
+    .bg-img {{ position: absolute; top: 38mm; left: 0; width: 100%; height: 259mm; object-fit: cover; z-index: 1; }}
+    .gradient-overlay {{ position: absolute; top: 38mm; left: 0; width: 100%; height: 259mm; background: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0) 46%, rgba(0,0,0,0.22) 60%, rgba(0,0,0,0.62) 74%, rgba(0,0,0,0.86) 87%, rgba(10,14,20,0.96) 100%); z-index: 2; }}
     
-    .top-bar {{ position: absolute; top: 0; left: 0; width: 100%; background-color: #ffffff; text-align: center; padding: 25px 0; z-index: 5; border-bottom: 3px solid {THEME_COLOR}; }}
-    .logo-main {{ max-width: 240px; display: inline-block; vertical-align: middle; }}
+    .cover-masthead {{ position: absolute; top: 0; left: 0; width: 100%; background-color: #ffffff; text-align: center; padding: 14px 12mm 13px 12mm; box-sizing: border-box; z-index: 5; border-bottom: 3px solid {THEME_COLOR}; }}
+    .logo-main {{ max-width: 155px; display: inline-block; vertical-align: middle; margin-bottom: 6px; }}
+    .masthead-title {{ font-size: 18.5pt; font-weight: bold; letter-spacing: 1.4px; text-transform: uppercase; color: #191716; line-height: 1.15; margin: 0 0 7px 0; }}
+    .masthead-meta {{ font-size: 8.2pt; text-transform: uppercase; letter-spacing: 1.1px; color: #555; border-top: 1px solid #dde4ec; padding-top: 6px; width: 92%; margin: 0 auto; }}
+    .masthead-meta strong {{ color: #222; }}
+    .masthead-period {{ font-size: 8.5pt; color: {THEME_COLOR}; font-style: italic; margin-top: 3px; }}
     
-    .cover-bottom-content {{ position: absolute; bottom: 50px; left: 0; width: 100%; text-align: center; color: white; z-index: 5; }}
-    .main-title {{ font-size: 36pt; font-weight: bold; margin-bottom: 15px; letter-spacing: 2px; text-transform: uppercase; line-height: 1.15; text-shadow: 0 4px 15px rgba(0,0,0,0.6); }}
-    .divider {{ width: 100px; height: 3px; background-color: {THEME_COLOR}; margin: 0 auto 20px auto; }}
-    .sub-title {{ font-size: 18pt; color: #E0E0E0; margin-bottom: 35px; font-style: italic; text-shadow: 0 2px 8px rgba(0,0,0,0.6); }}
-    
-    .meta-footer {{ font-size: 9.5pt; text-transform: uppercase; line-height: 1.6; color: #d4d4d4; padding-top: 18px; border-top: 1px solid rgba(255,255,255,0.2); width: 85%; margin: 0 auto; }}
+    .cover-bottom-content {{ position: absolute; bottom: 26px; left: 12mm; right: 12mm; text-align: left; color: #ffffff; z-index: 5; }}
+    .cover-lead-eyebrow {{ display: inline-block; font-size: 8.5pt; font-weight: bold; text-transform: uppercase; letter-spacing: 1.5px; color: #c8dff5; border-left: 3px solid {THEME_COLOR}; padding-left: 9px; margin-bottom: 7px; text-shadow: 0 1px 6px rgba(0,0,0,0.7); }}
+    .cover-lead-title {{ font-size: 20pt; font-weight: bold; line-height: 1.18; color: #ffffff; margin: 0 0 15px 0; text-shadow: 0 3px 12px rgba(0,0,0,0.78); }}
+    .cover-sub-label {{ font-size: 7.5pt; font-weight: bold; text-transform: uppercase; letter-spacing: 1.5px; color: #c9d6e4; border-top: 1px solid rgba(255,255,255,0.28); padding-top: 11px; margin-bottom: 8px; }}
+    .cover-sub-table {{ width: 100%; table-layout: fixed; border-collapse: collapse; }}
+    .cover-sub-cell {{ width: 50%; vertical-align: top; box-sizing: border-box; }}
+    .cover-sub-cell-left {{ padding-right: 14px; border-right: 1px solid rgba(255,255,255,0.22); }}
+    .cover-sub-cell-right {{ padding-left: 14px; padding-right: 2px; }}
+    .cover-sub-single {{ padding-right: 10px; }}
+    .cover-sub-author {{ font-size: 7.5pt; text-transform: uppercase; letter-spacing: 0.9px; color: #c8d2dc; margin-bottom: 3px; }}
+    .cover-sub-title {{ font-size: 10.5pt; line-height: 1.3; font-weight: bold; color: #f5f7fa; text-shadow: 0 1px 6px rgba(0,0,0,0.7); }}
     
     .toc-page {{ page-break-before: always; page-break-after: always; padding-top: 10mm; }}
     .toc-title {{ text-align: center; font-size: 24pt; color: {THEME_COLOR}; text-transform: uppercase; margin-bottom: 30px; margin-top: 20px; }}
@@ -1195,20 +1957,17 @@ html_kodas = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
         <img src="{cover_bg_data_uri}" class="bg-img">
         <div class="gradient-overlay"></div>
         
-        <div class="top-bar">
+        <div class="cover-masthead">
             <img src="{logo_src}" class="logo-main">
+            <div class="masthead-title">Religijos naujienų ir tikėjimo savaitraštis</div>
+            <div class="masthead-meta">
+                <strong>{leidinio_data}</strong> &nbsp;•&nbsp; <strong>Nr. {leidinio_numeris}</strong> &nbsp;•&nbsp; ISSN 3120-9742
+            </div>
+            <div class="masthead-period">Geriausi savaitės tekstai vienoje vietoje &nbsp;|&nbsp; {savaites_laikotarpis}</div>
         </div>
         
         <div class="cover-bottom-content">
-            <div class="main-title">Religijos naujienų ir<br>tikėjimo savaitraštis</div>
-            <div class="divider"></div>
-            <div class="sub-title">Geriausi savaitės tekstai vienoje vietoje</div>
-            
-            <div class="meta-footer">
-                <div><strong>DATA:</strong> {leidinio_data} &nbsp;&nbsp;|&nbsp;&nbsp; <strong>NUMERIS:</strong> {leidinio_numeris}</div>
-                <div style="margin-top: 4px;"><strong>LAIKOTARPIS:</strong> {savaites_laikotarpis}</div>
-                <div style="margin-top: 10px; font-size: 8.5pt; opacity: 0.75;">ISSN 3120-9742</div>
-            </div>
+            {virselio_anonsai_html}
         </div>
     </div>
 
@@ -1502,7 +2261,9 @@ pdf_url = (
 # 2 ŽINGSNIS: WORDPRESS PUBLIKAVIMAS ARBA ATNAUJINIMAS (PRIEŠ NAUJIENLAIŠKĮ!)
 # =========================================================================
 wp_religija_cat_id = 16  # Pagrindinė Religijos rubrika
-wp_savaitrastis_cat_id = int(os.environ.get("WP_CATEGORY_ID_RELIGIJA", "").strip() or 65204)
+wp_savaitrastis_cat_id = int(
+    os.environ.get("WP_CATEGORY_ID_RELIGIJA", "").strip() or 65204
+)
 wp_acf_author_id = 8149
 
 
@@ -1576,7 +2337,7 @@ if wp_rezimas in ("publish", "draft"):
     meta_aprasymas = (
         "Naujausias „Bernardinai.lt“ religijos ir tikėjimo savaitraštis (Nr."
         f" {leidinio_numeris}). Svarbiausi savaitės tekstai PDF formatu."
-    )[:140]
+    )[:155]
 
     nuotraukos_alt = (
         "Bernardinai.lt religijos naujienų ir tikėjimo savaitraštis Nr."
@@ -1769,6 +2530,7 @@ if nl_rezimas in ("siusti", "juodrastis"):
     """
 
     for straipsnis in pagrindiniai_straipsniai:
+        alt_safe = html_escape(straipsnis["title"], quote=True)
         meta_parts_mail = []
         if straipsnis["author"]:
             meta_parts_mail.append(straipsnis["author"])
@@ -1779,7 +2541,7 @@ if nl_rezimas in ("siusti", "juodrastis"):
 
         email_html += f"""
         <div style="margin-bottom: 40px; padding-bottom: 20px; border-bottom: 1px solid #eee;">
-            <img src="{straipsnis['email_image_url']}" alt="{straipsnis['title']}" style="width: 100%; max-width: 600px; border-radius: 8px; margin-bottom: 15px;">
+            <img src="{straipsnis['email_image_url']}" alt="{alt_safe}" style="width: 100%; max-width: 600px; border-radius: 8px; margin-bottom: 15px;">
             <h3 style="margin: 0 0 10px 0;"><a href="{straipsnis['link']}" style="color: #111; text-decoration: none; font-size: 20px;">{straipsnis['title']}</a></h3>
             <div style="color: {THEME_COLOR}; font-size: 12px; font-weight: bold; margin-bottom: 10px; text-transform: uppercase;">{meta_mail_eilute}</div>
             <p style="color: #555; font-size: 15px; line-height: 1.5; margin: 0;">{straipsnis['excerpt']}</p>
@@ -1792,6 +2554,7 @@ if nl_rezimas in ("siusti", "juodrastis"):
         <p style="color: #666; font-size: 13px; font-style: italic; margin-bottom: 20px;">Čia rasite Bernardinai.lt redaktorių ir žurnalistų atrinktus svarbiausius savaitės tekstus ir interviu.</p>
         """
         for straipsnis in kiti_straipsniai:
+            alt_safe = html_escape(straipsnis["title"], quote=True)
             meta_parts_mail = []
             if straipsnis["author"]:
                 meta_parts_mail.append(straipsnis["author"])
@@ -1802,7 +2565,7 @@ if nl_rezimas in ("siusti", "juodrastis"):
 
             email_html += f"""
             <div style="margin-bottom: 40px; padding-bottom: 20px; border-bottom: 1px solid #eee;">
-                <img src="{straipsnis['email_image_url']}" alt="{straipsnis['title']}" style="width: 100%; max-width: 600px; border-radius: 8px; margin-bottom: 15px;">
+                <img src="{straipsnis['email_image_url']}" alt="{alt_safe}" style="width: 100%; max-width: 600px; border-radius: 8px; margin-bottom: 15px;">
                 <h3 style="margin: 0 0 10px 0;"><a href="{straipsnis['link']}" style="color: #111; text-decoration: none; font-size: 20px;">{straipsnis['title']}</a></h3>
                 <div style="color: {THEME_COLOR}; font-size: 12px; font-weight: bold; margin-bottom: 10px; text-transform: uppercase;">{meta_mail_eilute}</div>
                 <p style="color: #555; font-size: 15px; line-height: 1.5; margin: 0;">{straipsnis['excerpt']}</p>
