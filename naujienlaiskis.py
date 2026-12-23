@@ -2059,9 +2059,8 @@ for i, straipsnis in enumerate(pagrindiniai_straipsniai):
         <div class="back-to-toc"><a href="#turinys">↑ Grįžti į turinį</a></div>
     </div>
     """
-    if (i + 1) % 2 == 0 or len(pagrindiniai_straipsniai) == 1:
         html_kodas += gauti_pilno_puslapio_reklama("kultura", reklamos_indeksas)
-        reklamos_indeksas += 2
+    reklamos_indeksas += 1
 
 if kiti_straipsniai:
     html_kodas += """
@@ -2170,9 +2169,11 @@ wp_logger.addHandler(img_watcher)
 
 print(f"Generuojamas PDF failas: {pdf_archyvas}...")
 try:
-    HTML(string=html_kodas, url_fetcher=weasyprint_url_fetcher).write_pdf(
-        pdf_archyvas
-    )
+    HTML(
+        string=html_kodas,
+        base_url="https://www.bernardinai.lt/",
+        url_fetcher=weasyprint_url_fetcher,
+    ).write_pdf(pdf_archyvas)
 except Exception:
     traceback.print_exc()
     kritine_klaida("Nepavyko sugeneruoti PDF failo!")
