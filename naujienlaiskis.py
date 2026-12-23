@@ -1742,14 +1742,14 @@ html_kodas = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
     .masthead-meta strong {{ color: #222; }}
     .masthead-period {{ font-size: 8.5pt; color: {THEME_COLOR}; font-style: italic; margin-top: 3px; }}
     
-    .cover-bottom-content {{ position: absolute; bottom: 26px; left: 0; width: 100%; padding: 0 34px; box-sizing: border-box; text-align: left; color: #ffffff; z-index: 5; }}
+    .cover-bottom-content {{ position: absolute; bottom: 26px; left: 12mm; right: 12mm; text-align: left; color: #ffffff; z-index: 5; }}
     .cover-lead-eyebrow {{ display: inline-block; font-size: 8.5pt; font-weight: bold; text-transform: uppercase; letter-spacing: 1.5px; color: #f0cfc9; border-left: 3px solid {THEME_COLOR}; padding-left: 9px; margin-bottom: 7px; text-shadow: 0 1px 6px rgba(0,0,0,0.7); }}
     .cover-lead-title {{ font-size: 20pt; font-weight: bold; line-height: 1.18; color: #ffffff; margin: 0 0 15px 0; text-shadow: 0 3px 12px rgba(0,0,0,0.78); }}
     .cover-sub-label {{ font-size: 7.5pt; font-weight: bold; text-transform: uppercase; letter-spacing: 1.5px; color: #d8c8be; border-top: 1px solid rgba(255,255,255,0.28); padding-top: 11px; margin-bottom: 8px; }}
     .cover-sub-table {{ width: 100%; table-layout: fixed; border-collapse: collapse; }}
-    .cover-sub-cell {{ width: 50%; vertical-align: top; }}
-    .cover-sub-cell-left {{ padding-right: 16px; border-right: 1px solid rgba(255,255,255,0.22); }}
-    .cover-sub-cell-right {{ padding-left: 16px; }}
+    .cover-sub-cell {{ width: 50%; vertical-align: top; box-sizing: border-box; }}
+    .cover-sub-cell-left {{ padding-right: 14px; border-right: 1px solid rgba(255,255,255,0.22); }}
+    .cover-sub-cell-right {{ padding-left: 14px; padding-right: 2px; }}
     .cover-sub-single {{ padding-right: 10px; }}
     .cover-sub-author {{ font-size: 7.5pt; text-transform: uppercase; letter-spacing: 0.9px; color: #d6ccc2; margin-bottom: 3px; }}
     .cover-sub-title {{ font-size: 10.5pt; line-height: 1.3; font-weight: bold; color: #f7f5f2; text-shadow: 0 1px 6px rgba(0,0,0,0.7); }}
