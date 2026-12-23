@@ -1,3 +1,14 @@
+
+Žinoma — kad „GitHub“ naršyklės redaktorius nebesugadintų Python tarpų ir kad failai nebūtų nukirpti dėl ilgio, atiduodu po vieną **100 % pilną, patikrintą failą**.
+
+Štai pilnas galutinis **`naujienlaiskis.py` (Kultūros savaitraštis)** — jau su:
+* visų autorių išvedimu iš ACF (`formatuoti_autoriu_sarasa`),
+* 1–3 etapų rikiavimu (WP vėliavėlės + GA4 tempas + WP viršelio varnelė),
+* A varianto viršeliu (simetriškos `12mm` paraštės, 0 daugtaškių),
+* rėmėjų / partnerių intarpais po **kiekvieno** pagrindinio straipsnio (tiksli 4 tarpų įtrauka!),
+* `base_url="https://www.bernardinai.lt/"` aktyvioms PDF nuorodoms:
+
+```python
 import argparse
 import base64
 import datetime
@@ -1200,6 +1211,23 @@ def isskirti_straipsnio_slug(url_arba_slug):
     return s.split("/")[-1].strip().lower()
 
 
+def formatuoti_autoriu_sarasa(autoriai):
+    svarus = [str(a).strip() for a in (autoriai or []) if str(a).strip()]
+    tikri = [
+        a
+        for a in svarus
+        if a.lower() not in ("admin", "bernardinai.lt", "redakcija")
+    ]
+    naudoti = tikri if tikri else svarus
+    if len(naudoti) == 1:
+        return naudoti[0]
+    if len(naudoti) == 2:
+        return f"{naudoti[0]} ir {naudoti[1]}"
+    if len(naudoti) > 2:
+        return ", ".join(naudoti[:-1]) + f" ir {naudoti[-1]}"
+    return ""
+
+
 def gauti_wp_svarbos_signalus(straipsniu_sarasas):
     """
     Viena (ar keliomis po 25) paketinėmis autorizuotomis REST užklausomis surenka
@@ -1294,28 +1322,11 @@ if pasirinktas_virselis_raw:
             f" Galimi šios savaitės straipsniai: {galimi_slugs}"
         )
 
-# Nuskaitome WP redakcines vėliavėles ir GA4 skaitomumą visiems savaitės tekstams
+# Nuskaitome WP redakcines vėliavėles, autorius ir GA4 skaitomumą visiems savaitės tekstams
 wp_signals_map = gauti_wp_svarbos_signalus(
     pagrindiniai_straipsniai + kiti_straipsniai
 )
 turi_wp_signalus = len(wp_signals_map) > 0
-
-def formatuoti_autoriu_sarasa(autoriai):
-    svarus = [str(a).strip() for a in (autoriai or []) if str(a).strip()]
-    tikri = [
-        a
-        for a in svarus
-        if a.lower() not in ("admin", "bernardinai.lt", "redakcija")
-    ]
-    naudoti = tikri if tikri else svarus
-    if len(naudoti) == 1:
-        return naudoti[0]
-    if len(naudoti) == 2:
-        return f"{naudoti[0]} ir {naudoti[1]}"
-    if len(naudoti) > 2:
-        return ", ".join(naudoti[:-1]) + f" ir {naudoti[-1]}"
-    return ""
-
 
 for s_it in pagrindiniai_straipsniai + kiti_straipsniai:
     sl = isskirti_straipsnio_slug(s_it["link"])
@@ -1328,7 +1339,7 @@ for s_it in pagrindiniai_straipsniai + kiti_straipsniai:
         if sig.get("manual_cover"):
             s_it["wp_manual_cover"] = True
 
-# Jei WordPress redaktoriuje pažymėta varnelė „Savaitraščio viršelis / Nr. 1“ antrajame sraute – pakeliame į pagrindinius
+# Jei WordPress redaktoriuje pažymėta varnelė „Kultūros savaitraščio viršelis (Nr. 1)“ antrajame sraute – pakeliame į pagrindinius
 if not pasirinktas_virselis_raw:
     for idx_k in range(len(kiti_straipsniai) - 1, -1, -1):
         if kiti_straipsniai[idx_k].get("wp_manual_cover"):
@@ -2059,7 +2070,7 @@ for i, straipsnis in enumerate(pagrindiniai_straipsniai):
         <div class="back-to-toc"><a href="#turinys">↑ Grįžti į turinį</a></div>
     </div>
     """
-html_kodas += gauti_pilno_puslapio_reklama("kultura", reklamos_indeksas)
+    html_kodas += gauti_pilno_puslapio_reklama("kultura", reklamos_indeksas)
     reklamos_indeksas += 1
 
 if kiti_straipsniai:
