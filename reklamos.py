@@ -58,6 +58,22 @@ def _theme_for_edition(leidinio_tipas):
     }
 
 
+def _normalize_click_url(raw_url, fallback="https://www.bernardinai.lt/parama/"):
+    """Užtikrina pilną absoliutų https:// URL, kad WeasyPrint visada sukurtų aktyvią PDF nuorodą."""
+    u = (raw_url or "").replace("&#038;", "&").replace("&amp;", "&").strip()
+    if not u or u == "#":
+        return fallback
+    if u.startswith("//"):
+        return "https:" + u
+    if u.startswith("/"):
+        return "https://www.bernardinai.lt" + u
+    if u.startswith("?"):
+        return "https://www.bernardinai.lt/" + u
+    if not re.match(r"^(?:https?://|mailto:)", u, flags=re.I):
+        return "https://" + u.lstrip("/")
+    return u
+
+
 def _is_valid_image_bytes(data):
     if not data or len(data) < 250:
         return False
@@ -87,15 +103,14 @@ def _email_safe_img_url(url):
 
 def _extract_clean_static_frame(im):
     """
-    Jei baneris yra animuotas GIF/WebP, surenka tikrus pilnus kadrus ir parenka
-    švarų, ilgiausiai rodomą statinį kadrą (vengiant tarpinių perėjimo kadrų su susiliejusiu tekstu).
+    Jei baneris yra animuotas GIF/WebP, naudoja paties Pillow integruotą kadrų dekodavimą
+    (kad nesusilietų skirtingos skaidrės!) ir parenka švarų, ilgiausiai rodomą kadrą.
     """
     n_frames = getattr(im, "n_frames", 1)
     if not getattr(im, "is_animated", False) or n_frames <= 1:
         im.load()
         return im.copy()
 
-    canvas = Image.new("RGBA", im.size, (255, 255, 255, 255))
     frames_info = []
     max_dur = 0
 
@@ -103,11 +118,11 @@ def _extract_clean_static_frame(im):
         try:
             im.seek(idx)
             dur = int(im.info.get("duration", 0) or 0)
-            frame_rgba = im.convert("RGBA")
-            canvas = Image.alpha_composite(canvas, frame_rgba)
+            # Pillow pats tvarkingai pritaiko GIF disposal_method – jokio rankinio sulipdymo!
+            snap = im.convert("RGBA").copy()
             if dur > max_dur:
                 max_dur = dur
-            frames_info.append((dur, canvas.copy()))
+            frames_info.append((dur, snap))
         except EOFError:
             break
 
@@ -115,14 +130,13 @@ def _extract_clean_static_frame(im):
         im.seek(0)
         return im.convert("RGBA")
 
-    # Ieškome paskutinio ilgos trukmės kadro (dažniausiai tai aiškus pagrindinis arba CTA kadras be perėjimo)
+    # Parenkame paskutinį ilgos trukmės kadrą (dažniausiai aiškiausia pagrindinė / CTA skaidrė)
     if max_dur >= 300:
         min_good = int(max_dur * 0.75)
         for dur, snap in reversed(frames_info):
             if dur >= min_good:
                 return snap
 
-    # Atsarginis variantas – paskutinis sukomponuotas kadras
     return frames_info[-1][1]
 
 
@@ -311,32 +325,36 @@ def _build_rotation_pool(leidinio_tipas):
 def _render_image_banner(
     img_src, link_url, title, formatas, siauras=False, theme=None
 ):
-    e_url = html.escape(link_url or "#", quote=True)
+    final_url = _normalize_click_url(link_url)
+    e_url = html.escape(final_url, quote=True)
     e_title = html.escape(title or "Reklama", quote=True)
     th = theme or _theme_for_edition("kultura")
 
     if formatas == "pdf":
         if siauras:
-            # Kompaktiškas 2-stulpelių intarpas skyriuje „Kiti savaitės tekstai“
+            # Kompaktiškas 2-stulpelių intarpas su aktyvia nuoroda tiek ant paveikslėlio, tiek apačioje
             return f"""
             <div class="ad-box" style="width: 100%; max-width: 100%; padding: 8px; border: 1px solid {th['border']}; background-color: {th['bg']}; border-radius: 6px; margin: 18px 0 12px 0; box-sizing: border-box; break-inside: avoid; page-break-inside: avoid; text-align: center;">
                 <div style="font-size: 7pt; color: #78716c; text-transform: uppercase; letter-spacing: 0.9px; margin-bottom: 5px; text-align: center;">Reklama</div>
                 <a href="{e_url}" style="display: block; width: 100%; text-decoration: none; border: 0;">
-                    <img src="{img_src}" alt="{e_title}" style="width: 100%; max-height: 220px; height: auto; object-fit: contain; border-radius: 4px; display: block; margin: 0 auto; border: 0;">
+                    <img src="{img_src}" alt="{e_title}" style="width: 100%; max-height: 210px; height: auto; object-fit: contain; border-radius: 4px; display: block; margin: 0 auto; border: 0;">
                 </a>
+                <div style="margin-top: 6px; text-align: center;">
+                    <a href="{e_url}" style="font-size: 8pt; font-weight: bold; color: {th['accent']}; text-decoration: none;">Atidaryti pasiūlymą →</a>
+                </div>
             </div>
             """
-        # 1 VARIANTAS: pilno 100 % A4 pločio žurnalinis rėmėjo intarpas tarp straipsnių (be tuščių puslapių!)
+        # 1 VARIANTAS: pilno 100 % A4 pločio žurnalinis rėmėjo intarpas (paspaudžiamas ir baneris, ir tekstinė nuoroda!)
         return f"""
-        <div class="ad-box" style="width: 100%; max-width: 100%; padding: 11px 14px 13px 14px; border: 1px solid {th['border']}; border-top: 2.5px solid {th['accent']}; background-color: {th['bg']}; border-radius: 8px; margin: 26px 0 10px 0; box-sizing: border-box; break-inside: avoid; page-break-inside: avoid; text-align: center;">
+        <div class="ad-box" style="width: 100%; max-width: 100%; padding: 10px 14px 12px 14px; border: 1px solid {th['border']}; border-top: 2.5px solid {th['accent']}; background-color: {th['bg']}; border-radius: 8px; margin: 22px 0 10px 0; box-sizing: border-box; break-inside: avoid; page-break-inside: avoid; text-align: center;">
             <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-bottom: 7px;">
                 <tr>
                     <td align="left" style="font-size: 7.5pt; font-weight: bold; color: {th['accent']}; text-transform: uppercase; letter-spacing: 1.1px;">Rėmėjas &nbsp;•&nbsp; Reklama</td>
-                    <td align="right" style="font-size: 7.5pt; color: #78716c;">Reklama leidinyje: <a href="mailto:reklama@bernardinai.lt" style="color: {th['accent']}; text-decoration: none; font-weight: bold;">reklama@bernardinai.lt</a></td>
+                    <td align="right" style="font-size: 8pt;"><a href="{e_url}" style="color: {th['accent']}; text-decoration: none; font-weight: bold;">Atidaryti pasiūlymą →</a></td>
                 </tr>
             </table>
             <a href="{e_url}" style="display: block; width: 100%; text-decoration: none; border: 0;">
-                <img src="{img_src}" alt="{e_title}" style="width: 100%; max-height: 215px; height: auto; object-fit: contain; border-radius: 5px; display: block; margin: 0 auto; border: 0;">
+                <img src="{img_src}" alt="{e_title}" style="width: 100%; max-height: 210px; height: auto; object-fit: contain; border-radius: 5px; display: block; margin: 0 auto; border: 0;">
             </a>
         </div>
         """
@@ -355,9 +373,13 @@ def _render_smart_house_ad(ad_data, formatas, siauras=False, theme=None):
     th = theme or _theme_for_edition("kultura")
     accent = th["accent"]
     click_url = html.escape(
-        ad_data.get("click_url") or "https://www.bernardinai.lt/parama/", quote=True
+        _normalize_click_url(
+            ad_data.get("click_url") or ad_data.get("url"),
+            fallback="https://www.bernardinai.lt/parama/",
+        ),
+        quote=True,
     )
-    box_margin = "18px 0 12px 0" if siauras else "26px 0 10px 0"
+    box_margin = "18px 0 12px 0" if siauras else "22px 0 10px 0"
 
     if kind == "smart_sms":
         if formatas == "pdf":
@@ -445,7 +467,9 @@ def _render_showcase_block(sc, formatas, siauras=False, theme=None):
     heading = html.escape(sc.get("heading") or "")
     sub = html.escape(sc.get("sub") or "")
     btn_label = html.escape(sc.get("btn_label") or "Žiūrėti →")
-    btn_url = html.escape(sc.get("btn_url") or "#", quote=True)
+    btn_url = html.escape(
+        _normalize_click_url(sc.get("btn_url")), quote=True
+    )
     is_gymglish = bool(sc.get("is_gymglish"))
     items = sc.get("items") or []
     if not items:
@@ -454,14 +478,17 @@ def _render_showcase_block(sc, formatas, siauras=False, theme=None):
     if formatas == "pdf":
         max_cards = 2 if siauras else 3
         img_max_h = 75 if siauras else 100
-        box_margin = "18px 0 12px 0" if siauras else "26px 0 10px 0"
+        box_margin = "18px 0 12px 0" if siauras else "22px 0 10px 0"
         cards_html = ""
         if is_gymglish:
             rows = ""
             for it in items[:5]:
                 it_t = html.escape(it.get("title") or "")
                 it_p = html.escape(it.get("price") or "")
-                it_u = html.escape(it.get("url") or btn_url, quote=True)
+                it_u = html.escape(
+                    _normalize_click_url(it.get("url"), fallback=_normalize_click_url(sc.get("btn_url"))),
+                    quote=True,
+                )
                 rows += (
                     f'<tr><td style="padding: 6px 9px; background: #ffffff; border: 1px solid #e5e7eb; font-size: 8.8pt;">'
                     f'<a href="{it_u}" style="display: block; text-decoration: none; color: #111827; font-weight: bold;">{it_t}</a>'
@@ -486,7 +513,10 @@ def _render_showcase_block(sc, formatas, siauras=False, theme=None):
                 it_t = html.escape(it.get("title") or "")
                 it_p = html.escape(it.get("price") or "")
                 it_cta = html.escape(it.get("cta") or "Įsigyti →")
-                it_u = html.escape(it.get("url") or btn_url, quote=True)
+                it_u = html.escape(
+                    _normalize_click_url(it.get("url"), fallback=_normalize_click_url(sc.get("btn_url"))),
+                    quote=True,
+                )
                 cells += (
                     f'<td width="{col_w}%" valign="top" style="background: #ffffff; border: 1px solid #e5e7eb; border-radius: 6px; padding: 8px; text-align: center;">'
                     f'<a href="{it_u}" style="display: block; width: 100%; text-decoration: none; color: #111827;">'
@@ -517,7 +547,10 @@ def _render_showcase_block(sc, formatas, siauras=False, theme=None):
         for it in items[:5]:
             it_t = html.escape(it.get("title") or "")
             it_p = html.escape(it.get("price") or "")
-            it_u = html.escape(it.get("url") or btn_url, quote=True)
+            it_u = html.escape(
+                _normalize_click_url(it.get("url"), fallback=_normalize_click_url(sc.get("btn_url"))),
+                quote=True,
+            )
             rows_html += (
                 f'<tr><td style="padding: 9px 12px; background-color: #ffffff; border: 1px solid #e5e7eb; border-right: none; font-family: Arial, sans-serif; font-size: 14px; font-weight: bold;">'
                 f'<a href="{it_u}" target="_blank" rel="noopener noreferrer" style="text-decoration: none; color: #111827;">{it_t}</a>'
@@ -537,7 +570,10 @@ def _render_showcase_block(sc, formatas, siauras=False, theme=None):
             it_t = html.escape(it.get("title") or "")
             it_p = html.escape(it.get("price") or "")
             it_cta = html.escape(it.get("cta") or "Įsigyti →")
-            it_u = html.escape(it.get("url") or btn_url, quote=True)
+            it_u = html.escape(
+                _normalize_click_url(it.get("url"), fallback=_normalize_click_url(sc.get("btn_url"))),
+                quote=True,
+            )
             cells += (
                 f'<td width="{col_w}%" valign="top" style="padding: 5px;">'
                 f'<table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #ffffff; border: 1px solid #e5e7eb; border-radius: 6px;">'
@@ -602,7 +638,7 @@ def _render_single_entry(entry, formatas, siauras=False, theme=None):
         if img_src:
             return _render_image_banner(
                 img_src,
-                data.get("link", "#"),
+                data.get("link") or data.get("url"),
                 data.get("title", "Reklama"),
                 formatas,
                 siauras=siauras,
@@ -616,6 +652,9 @@ def _render_single_entry(entry, formatas, siauras=False, theme=None):
                 if siauras
                 else data.get("img", "")
             )
+            click_target = (
+                data.get("click_url") or data.get("url") or data.get("link")
+            )
             if formatas == "pdf":
                 img_src, w, h = _download_pdf_image_info(raw_img)
                 if not img_src:
@@ -624,7 +663,7 @@ def _render_single_entry(entry, formatas, siauras=False, theme=None):
                     return ""
                 return _render_image_banner(
                     img_src,
-                    data.get("click_url", "#"),
+                    click_target,
                     data.get("title", "Reklama"),
                     formatas,
                     siauras=siauras,
@@ -634,7 +673,7 @@ def _render_single_entry(entry, formatas, siauras=False, theme=None):
             if img_src:
                 return _render_image_banner(
                     img_src,
-                    data.get("click_url", "#"),
+                    click_target,
                     data.get("title", "Reklama"),
                     formatas,
                     siauras=siauras,
