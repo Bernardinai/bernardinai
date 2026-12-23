@@ -55,7 +55,7 @@ COVER_MIN_ASPECT = float(os.environ.get("COVER_MIN_ASPECT", "0.55"))
 COVER_MAX_ASPECT = float(os.environ.get("COVER_MAX_ASPECT", "2.05"))
 
 # Automatinio pakėlimo iš papildomo srauto į „Savaitės svarbiausius“ slenksčiai
-PROMOTE_MIN_SCORE = int(os.environ.get("PROMOTE_MIN_SCORE", "68"))
+PROMOTE_MIN_SCORE = int(os.environ.get("PROMOTE_MIN_SCORE", "76"))
 PROMOTE_MAX_COUNT = int(os.environ.get("PROMOTE_MAX_COUNT", "2"))
 PROMOTE_MIN_WORDS = int(os.environ.get("PROMOTE_MIN_WORDS", "700"))
 
@@ -872,14 +872,22 @@ def apdoroti_straipsni(entry, is_main=True):
     if not link or link == "#":
         kritine_klaida("Rastas straipsnis be nuorodos (link)!")
 
-    if link in matyti_url:
-        return None
-
     raw_title = (
         getattr(entry, "title", "").replace("\n", " ").replace("\r", "").strip()
     )
     if not raw_title:
         kritine_klaida(f"Rastas straipsnis be pavadinimo ({link})!")
+
+    pub_date_obj = konvertuoti_rss_data_lt(entry, raw_title)
+
+    # Pirmiausia tikriname datą, kad seni savaitraščio įrašai nesuktų RSS paieškos per 9 puslapius
+    if pub_date_obj < one_week_ago:
+        return "SENESNIS"
+    if pub_date_obj > today:
+        return None
+
+    if link in matyti_url:
+        return None
 
     title_lower = raw_title.lower()
     if (
@@ -888,14 +896,6 @@ def apdoroti_straipsni(entry, is_main=True):
     ):
         print(f"Praleidžiamas savaitraščio įrašas: {raw_title}")
         return None
-
-    pub_date_obj = konvertuoti_rss_data_lt(entry, raw_title)
-
-    # Jei perleidžiamas ankstesnės datos numeris, praleidžiame vėliau išleistus straipsnius
-    if pub_date_obj > today:
-        return None
-    if pub_date_obj < one_week_ago:
-        return "SENESNIS"
 
     data_lt = (
         f"{pub_date_obj.year} m. {menesiai[pub_date_obj.month - 1]}"
@@ -1444,6 +1444,8 @@ def apskaiciuoti_straipsnio_svarba(str_item):
 
     if str_item.get("manual_cover"):
         priezastys.insert(0, "RANKINIS VIRŠELIS")
+    if str_item.get("promoted_from_secondary"):
+        priezastys.append("pakeltas iš papildomo")
 
     str_item["is_promo"] = yra_reklama_ar_anonsas
     str_item["importance_score"] = balas
@@ -1496,13 +1498,14 @@ kiti_straipsniai.sort(
     reverse=True,
 )
 
-# Automatinis ryškiausių autorinių kultūros tekstų pakėlimas iš antrojo srauto į „Savaitės svarbiausius“
+# Automatinis ryškiausių originalių Bernardinai.lt kultūros tekstų pakėlimas iš antrojo srauto
 pakelti_straipsniai = []
 likusieji_kiti = []
 for s_it in kiti_straipsniai:
     if (
         len(pakelti_straipsniai) < PROMOTE_MAX_COUNT
         and not s_it.get("is_promo")
+        and s_it.get("source", "").strip().lower() == "bernardinai.lt"
         and s_it.get("importance_score", 0) >= PROMOTE_MIN_SCORE
         and int(s_it.get("word_count", 0)) >= PROMOTE_MIN_WORDS
         and s_it.get("author", "").strip().lower()
@@ -1534,7 +1537,7 @@ for s_it in kiti_straipsniai:
                     s_it["img_width"] = kita_info.get("orig_width", 0)
                     s_it["img_height"] = kita_info.get("orig_height", 0)
         s_it["promoted_from_secondary"] = True
-        s_it.setdefault("score_reasons", []).append("pakeltas iš papildomo")
+        apskaiciuoti_straipsnio_svarba(s_it)
         pakelti_straipsniai.append(s_it)
     else:
         likusieji_kiti.append(s_it)
@@ -1644,41 +1647,77 @@ print(
 )
 
 # =========================================================================
-# PDF HTML FORMAVIMAS IR GENERAVIMAS
+# PDF HTML FORMAVIMAS IR GENERAVIMAS (A VARIANTAS – ŽURNALINIS VIRŠELIS BE DAUGTAŠKIŲ)
 # =========================================================================
 reklamos_indeksas = 0
 THEME_COLOR = "#7a2222"
 
+# Viršelyje visada rodomas pats viršelio straipsnis (didesniu šriftu) + iki 2 kitų aukščiausių straipsnių greta (be jokių daugtaškių!)
+virselio_kandidatai = [cover_article]
+for s_it in pagrindiniai_straipsniai:
+    if s_it["link"] != cover_article["link"] and not s_it.get("is_promo"):
+        virselio_kandidatai.append(s_it)
+    if len(virselio_kandidatai) >= 3:
+        break
 
-def sutrumpinti_virselio_antraste(tekstas, maks_ilgis=92):
-    t = re.sub(r"\s+", " ", (tekstas or "")).strip()
-    if len(t) <= maks_ilgis:
-        return t
-    kirptas = t[: maks_ilgis - 1].rsplit(" ", 1)[0].rstrip(" ,;:-–—")
-    return (kirptas or t[: maks_ilgis - 1]) + "…"
+if len(virselio_kandidatai) < 3:
+    for s_it in pagrindiniai_straipsniai:
+        if s_it["link"] not in {x["link"] for x in virselio_kandidatai}:
+            virselio_kandidatai.append(s_it)
+        if len(virselio_kandidatai) >= 3:
+            break
 
+lead_str = virselio_kandidatai[0]
+lead_aut = html_escape(lead_str.get("author", "").strip())
+lead_tit = html_escape(re.sub(r"\s+", " ", lead_str.get("title", "")).strip())
+lead_eyebrow = (
+    f'VIRŠELIO TEMA &nbsp;•&nbsp; {lead_aut}' if lead_aut else "VIRŠELIO TEMA"
+)
 
-virselio_anonsai_src = [
-    s for s in pagrindiniai_straipsniai if not s.get("is_promo")
-][:3] or pagrindiniai_straipsniai[:3]
-
-virselio_anonsai_html = ""
-if virselio_anonsai_src:
-    eilutes = []
-    for s_an in virselio_anonsai_src:
-        aut_s = html_escape(s_an.get("author", "").strip())
-        tit_s = html_escape(sutrumpinti_virselio_antraste(s_an.get("title", "")))
-        aut_html = f'<div class="cover-hl-author">{aut_s}</div>' if aut_s else ""
-        eilutes.append(
-            f'<div class="cover-hl-item">{aut_html}'
-            f'<div class="cover-hl-title">{tit_s}</div></div>'
-        )
-    virselio_anonsai_html = (
-        '<div class="cover-highlights">'
-        '<div class="cover-hl-label">Šiame numeryje</div>'
-        + "".join(eilutes)
-        + "</div>"
+antriniai_anonsai_html = ""
+antriniai_str = virselio_kandidatai[1:3]
+if len(antriniai_str) == 2:
+    c1_aut = html_escape(antriniai_str[0].get("author", "").strip())
+    c1_tit = html_escape(
+        re.sub(r"\s+", " ", antriniai_str[0].get("title", "")).strip()
     )
+    c2_aut = html_escape(antriniai_str[1].get("author", "").strip())
+    c2_tit = html_escape(
+        re.sub(r"\s+", " ", antriniai_str[1].get("title", "")).strip()
+    )
+    antriniai_anonsai_html = f"""
+        <div class="cover-sub-label">Taip pat šiame numeryje</div>
+        <table class="cover-sub-table" cellpadding="0" cellspacing="0">
+            <tr>
+                <td class="cover-sub-cell cover-sub-cell-left">
+                    {f'<div class="cover-sub-author">{c1_aut}</div>' if c1_aut else ''}
+                    <div class="cover-sub-title">{c1_tit}</div>
+                </td>
+                <td class="cover-sub-cell cover-sub-cell-right">
+                    {f'<div class="cover-sub-author">{c2_aut}</div>' if c2_aut else ''}
+                    <div class="cover-sub-title">{c2_tit}</div>
+                </td>
+            </tr>
+        </table>
+    """
+elif len(antriniai_str) == 1:
+    c1_aut = html_escape(antriniai_str[0].get("author", "").strip())
+    c1_tit = html_escape(
+        re.sub(r"\s+", " ", antriniai_str[0].get("title", "")).strip()
+    )
+    antriniai_anonsai_html = f"""
+        <div class="cover-sub-label">Taip pat šiame numeryje</div>
+        <div class="cover-sub-single">
+            {f'<div class="cover-sub-author">{c1_aut}</div>' if c1_aut else ''}
+            <div class="cover-sub-title">{c1_tit}</div>
+        </div>
+    """
+
+virselio_anonsai_html = f"""
+    <div class="cover-lead-eyebrow">{lead_eyebrow}</div>
+    <div class="cover-lead-title">{lead_tit}</div>
+    {antriniai_anonsai_html}
+"""
 
 html_kodas = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <style>
@@ -1693,22 +1732,27 @@ html_kodas = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
     html, body {{ margin: 0; padding: 0; }}
     body {{ font-family: 'Georgia', serif; color: #222; line-height: 1.6; font-size: 11pt; }}
     
-    .cover-page {{ page: cover; position: relative; width: 210mm; height: 297mm; background-color: #1a1a1a; overflow: hidden; }}
-    .bg-img {{ position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; }}
-    .gradient-overlay {{ position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.02) 25%, rgba(0,0,0,0.10) 40%, rgba(0,0,0,0.28) 54%, rgba(0,0,0,0.56) 68%, rgba(0,0,0,0.82) 82%, rgba(0,0,0,0.94) 92%, rgba(12,12,12,0.98) 100%); z-index: 2; }}
-    .top-bar {{ position: absolute; top: 0; left: 0; width: 100%; background-color: #ffffff; text-align: center; padding: 25px 0; z-index: 5; border-bottom: 3px solid {THEME_COLOR}; }}
-    .logo-main {{ max-width: 240px; display: inline-block; vertical-align: middle; }}
-    .cover-bottom-content {{ position: absolute; bottom: 34px; left: 0; width: 100%; text-align: center; color: white; z-index: 5; }}
-    .main-title {{ font-size: 38pt; font-weight: bold; margin-bottom: 12px; letter-spacing: 2px; text-transform: uppercase; line-height: 1.08; text-shadow: 0 4px 15px rgba(0,0,0,0.65); }}
-    .divider {{ width: 100px; height: 3px; background-color: {THEME_COLOR}; margin: 0 auto 14px auto; }}
-    .sub-title {{ font-size: 15.5pt; color: #E5E5E5; margin-bottom: 18px; font-style: italic; text-shadow: 0 2px 8px rgba(0,0,0,0.65); }}
-    .cover-highlights {{ width: 82%; margin: 0 auto 20px auto; padding: 13px 18px; background-color: rgba(14, 12, 11, 0.56); border-left: 3px solid {THEME_COLOR}; border-radius: 4px; text-align: left; }}
-    .cover-hl-label {{ font-size: 8.5pt; text-transform: uppercase; letter-spacing: 1.6px; color: #e2b9b3; font-weight: bold; margin-bottom: 8px; }}
-    .cover-hl-item {{ margin-bottom: 8px; padding-bottom: 7px; border-bottom: 1px solid rgba(255,255,255,0.14); }}
-    .cover-hl-item:last-child {{ margin-bottom: 0; padding-bottom: 0; border-bottom: none; }}
-    .cover-hl-author {{ font-size: 8pt; text-transform: uppercase; letter-spacing: 0.8px; color: #d6ccc2; margin-bottom: 2px; }}
-    .cover-hl-title {{ font-size: 10.5pt; line-height: 1.3; font-weight: bold; color: #ffffff; }}
-    .meta-footer {{ font-size: 9.5pt; text-transform: uppercase; line-height: 1.6; color: #d4d4d4; padding-top: 16px; border-top: 1px solid rgba(255,255,255,0.2); width: 85%; margin: 0 auto; }}
+    .cover-page {{ page: cover; position: relative; width: 210mm; height: 297mm; background-color: #141210; overflow: hidden; }}
+    .bg-img {{ position: absolute; top: 38mm; left: 0; width: 100%; height: 259mm; object-fit: cover; z-index: 1; }}
+    .gradient-overlay {{ position: absolute; top: 38mm; left: 0; width: 100%; height: 259mm; background: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0) 46%, rgba(0,0,0,0.22) 60%, rgba(0,0,0,0.62) 74%, rgba(0,0,0,0.86) 87%, rgba(12,11,10,0.96) 100%); z-index: 2; }}
+    .cover-masthead {{ position: absolute; top: 0; left: 0; width: 100%; background-color: #ffffff; text-align: center; padding: 14px 28px 13px 28px; box-sizing: border-box; z-index: 5; border-bottom: 3px solid {THEME_COLOR}; }}
+    .logo-main {{ max-width: 155px; display: inline-block; vertical-align: middle; margin-bottom: 6px; }}
+    .masthead-title {{ font-size: 27pt; font-weight: bold; letter-spacing: 3.5px; text-transform: uppercase; color: #191716; line-height: 1.08; margin: 0 0 6px 0; }}
+    .masthead-meta {{ font-size: 8.2pt; text-transform: uppercase; letter-spacing: 1.1px; color: #555; border-top: 1px solid #e6dfd5; padding-top: 6px; width: 92%; margin: 0 auto; }}
+    .masthead-meta strong {{ color: #222; }}
+    .masthead-period {{ font-size: 8.5pt; color: {THEME_COLOR}; font-style: italic; margin-top: 3px; }}
+    
+    .cover-bottom-content {{ position: absolute; bottom: 26px; left: 0; width: 100%; padding: 0 34px; box-sizing: border-box; text-align: left; color: #ffffff; z-index: 5; }}
+    .cover-lead-eyebrow {{ display: inline-block; font-size: 8.5pt; font-weight: bold; text-transform: uppercase; letter-spacing: 1.5px; color: #f0cfc9; border-left: 3px solid {THEME_COLOR}; padding-left: 9px; margin-bottom: 7px; text-shadow: 0 1px 6px rgba(0,0,0,0.7); }}
+    .cover-lead-title {{ font-size: 20pt; font-weight: bold; line-height: 1.18; color: #ffffff; margin: 0 0 15px 0; text-shadow: 0 3px 12px rgba(0,0,0,0.78); }}
+    .cover-sub-label {{ font-size: 7.5pt; font-weight: bold; text-transform: uppercase; letter-spacing: 1.5px; color: #d8c8be; border-top: 1px solid rgba(255,255,255,0.28); padding-top: 11px; margin-bottom: 8px; }}
+    .cover-sub-table {{ width: 100%; table-layout: fixed; border-collapse: collapse; }}
+    .cover-sub-cell {{ width: 50%; vertical-align: top; }}
+    .cover-sub-cell-left {{ padding-right: 16px; border-right: 1px solid rgba(255,255,255,0.22); }}
+    .cover-sub-cell-right {{ padding-left: 16px; }}
+    .cover-sub-single {{ padding-right: 10px; }}
+    .cover-sub-author {{ font-size: 7.5pt; text-transform: uppercase; letter-spacing: 0.9px; color: #d6ccc2; margin-bottom: 3px; }}
+    .cover-sub-title {{ font-size: 10.5pt; line-height: 1.3; font-weight: bold; color: #f7f5f2; text-shadow: 0 1px 6px rgba(0,0,0,0.7); }}
     
     .toc-page {{ page-break-before: always; page-break-after: always; padding-top: 10mm; }}
     .toc-title {{ text-align: center; font-size: 24pt; color: {THEME_COLOR}; text-transform: uppercase; margin-bottom: 30px; margin-top: 20px; }}
@@ -1757,21 +1801,17 @@ html_kodas = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
         <img src="{cover_bg_data_uri}" class="bg-img">
         <div class="gradient-overlay"></div>
         
-        <div class="top-bar">
+        <div class="cover-masthead">
             <img src="{logo_src}" class="logo-main">
+            <div class="masthead-title">Kultūros savaitraštis</div>
+            <div class="masthead-meta">
+                <strong>{leidinio_data}</strong> &nbsp;•&nbsp; <strong>Nr. {leidinio_numeris}</strong> &nbsp;•&nbsp; ISSN 3120-9696
+            </div>
+            <div class="masthead-period">Geriausi savaitės tekstai vienoje vietoje &nbsp;|&nbsp; {savaites_laikotarpis}</div>
         </div>
         
         <div class="cover-bottom-content">
-            <div class="main-title">Kultūros<br>savaitraštis</div>
-            <div class="divider"></div>
-            <div class="sub-title">Geriausi savaitės tekstai vienoje vietoje</div>
             {virselio_anonsai_html}
-            
-            <div class="meta-footer">
-                <div><strong>DATA:</strong> {leidinio_data} &nbsp;&nbsp;|&nbsp;&nbsp; <strong>NUMERIS:</strong> {leidinio_numeris}</div>
-                <div style="margin-top: 4px;"><strong>LAIKOTARPIS:</strong> {savaites_laikotarpis}</div>
-                <div style="margin-top: 10px; font-size: 8.5pt; opacity: 0.75;">ISSN 3120-9696</div>
-            </div>
         </div>
     </div>
 
