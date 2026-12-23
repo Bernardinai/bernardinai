@@ -1300,11 +1300,31 @@ wp_signals_map = gauti_wp_svarbos_signalus(
 )
 turi_wp_signalus = len(wp_signals_map) > 0
 
+def formatuoti_autoriu_sarasa(autoriai):
+    svarus = [str(a).strip() for a in (autoriai or []) if str(a).strip()]
+    tikri = [
+        a
+        for a in svarus
+        if a.lower() not in ("admin", "bernardinai.lt", "redakcija")
+    ]
+    naudoti = tikri if tikri else svarus
+    if len(naudoti) == 1:
+        return naudoti[0]
+    if len(naudoti) == 2:
+        return f"{naudoti[0]} ir {naudoti[1]}"
+    if len(naudoti) > 2:
+        return ", ".join(naudoti[:-1]) + f" ir {naudoti[-1]}"
+    return ""
+
+
 for s_it in pagrindiniai_straipsniai + kiti_straipsniai:
     sl = isskirti_straipsnio_slug(s_it["link"])
     sig = wp_signals_map.get(sl)
     if isinstance(sig, dict):
         s_it["wp_signals"] = sig
+        wp_aut_txt = formatuoti_autoriu_sarasa(sig.get("authors"))
+        if wp_aut_txt:
+            s_it["author"] = wp_aut_txt
         if sig.get("manual_cover"):
             s_it["wp_manual_cover"] = True
 
