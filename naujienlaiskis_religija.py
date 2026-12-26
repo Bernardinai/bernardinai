@@ -1196,6 +1196,23 @@ def isskirti_straipsnio_slug(url_arba_slug):
     return s.split("/")[-1].strip().lower()
 
 
+def formatuoti_autoriu_sarasa(autoriai):
+    svarus = [str(a).strip() for a in (autoriai or []) if str(a).strip()]
+    tikri = [
+        a
+        for a in svarus
+        if a.lower() not in ("admin", "bernardinai.lt", "redakcija")
+    ]
+    naudoti = tikri if tikri else svarus
+    if len(naudoti) == 1:
+        return naudoti[0]
+    if len(naudoti) == 2:
+        return f"{naudoti[0]} ir {naudoti[1]}"
+    if len(naudoti) > 2:
+        return ", ".join(naudoti[:-1]) + f" ir {naudoti[-1]}"
+    return ""
+
+
 def gauti_wp_svarbos_signalus(straipsniu_sarasas):
     """
     Paketinėmis autorizuotomis REST užklausomis surenka brn_newsletter_signals
@@ -1289,28 +1306,11 @@ if pasirinktas_virselis_raw:
             f" Galimi šios savaitės straipsniai: {galimi_slugs}"
         )
 
-# Nuskaitome WP redakcines vėliavėles ir GA4 skaitomumą visiems savaitės tekstams
+# Nuskaitome WP redakcines vėliavėles, autorius ir GA4 skaitomumą visiems savaitės tekstams
 wp_signals_map = gauti_wp_svarbos_signalus(
     pagrindiniai_straipsniai + kiti_straipsniai
 )
 turi_wp_signalus = len(wp_signals_map) > 0
-
-def formatuoti_autoriu_sarasa(autoriai):
-    svarus = [str(a).strip() for a in (autoriai or []) if str(a).strip()]
-    tikri = [
-        a
-        for a in svarus
-        if a.lower() not in ("admin", "bernardinai.lt", "redakcija")
-    ]
-    naudoti = tikri if tikri else svarus
-    if len(naudoti) == 1:
-        return naudoti[0]
-    if len(naudoti) == 2:
-        return f"{naudoti[0]} ir {naudoti[1]}"
-    if len(naudoti) > 2:
-        return ", ".join(naudoti[:-1]) + f" ir {naudoti[-1]}"
-    return ""
-
 
 for s_it in pagrindiniai_straipsniai + kiti_straipsniai:
     sl = isskirti_straipsnio_slug(s_it["link"])
@@ -1912,7 +1912,7 @@ html_kodas = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
     
     .cover-masthead {{ position: absolute; top: 0; left: 0; width: 100%; background-color: #ffffff; text-align: center; padding: 14px 12mm 13px 12mm; box-sizing: border-box; z-index: 5; border-bottom: 3px solid {THEME_COLOR}; }}
     .logo-main {{ max-width: 155px; display: inline-block; vertical-align: middle; margin-bottom: 6px; }}
-    .masthead-title {{ font-size: 18.5pt; font-weight: bold; letter-spacing: 1.4px; text-transform: uppercase; color: #191716; line-height: 1.15; margin: 0 0 7px 0; }}
+    .masthead-title {{ font-size: 18.5pt; font-weight: bold; letter-spacing: 1.4px; text-transform: uppercase; color: #191716; line-height: 1.26; margin: 0 0 7px 0; }}
     .masthead-meta {{ font-size: 8.2pt; text-transform: uppercase; letter-spacing: 1.1px; color: #555; border-top: 1px solid #dde4ec; padding-top: 6px; width: 92%; margin: 0 auto; }}
     .masthead-meta strong {{ color: #222; }}
     .masthead-period {{ font-size: 8.5pt; color: {THEME_COLOR}; font-style: italic; margin-top: 3px; }}
@@ -2062,9 +2062,8 @@ for i, straipsnis in enumerate(pagrindiniai_straipsniai):
         <div class="back-to-toc"><a href="#turinys">↑ Grįžti į turinį</a></div>
     </div>
     """
-    if (i + 1) % 2 == 0 or len(pagrindiniai_straipsniai) == 1:
-        html_kodas += gauti_pilno_puslapio_reklama("religija", reklamos_indeksas)
-        reklamos_indeksas += 2
+    html_kodas += gauti_pilno_puslapio_reklama("religija", reklamos_indeksas)
+    reklamos_indeksas += 1
 
 if kiti_straipsniai:
     html_kodas += """
@@ -2182,9 +2181,11 @@ wp_logger.addHandler(img_watcher)
 
 print(f"Generuojamas PDF failas: {pdf_archyvas}...")
 try:
-    HTML(string=html_kodas, url_fetcher=weasyprint_url_fetcher).write_pdf(
-        pdf_archyvas
-    )
+    HTML(
+        string=html_kodas,
+        base_url="https://www.bernardinai.lt/",
+        url_fetcher=weasyprint_url_fetcher,
+    ).write_pdf(pdf_archyvas)
 except Exception:
     traceback.print_exc()
     kritine_klaida("Nepavyko sugeneruoti PDF failo!")
