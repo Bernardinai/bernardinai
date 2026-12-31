@@ -2342,9 +2342,8 @@ pdf_url = (
 # 2 ŽINGSNIS: WORDPRESS PUBLIKAVIMAS ARBA ATNAUJINIMAS (PRIEŠ NAUJIENLAIŠKĮ!)
 # =========================================================================
 wp_religija_cat_id = 16  # Pagrindinė Religijos rubrika
-wp_savaitrastis_cat_id = int(
-    os.environ.get("WP_CATEGORY_ID_RELIGIJA", "").strip() or 65204
-)
+wp_savaitrastis_cat_id = 65204  # Subkategorija „Religijos naujienų ir tikėjimo savaitraštis“
+wp_extra_religija_cat = os.environ.get("WP_CATEGORY_ID_RELIGIJA", "").strip()
 wp_acf_author_id = 8149
 
 
@@ -2496,9 +2495,12 @@ if wp_rezimas in ("publish", "draft"):
     </a>
 </p>"""
 
-    kategorijos_sarasas = [wp_religija_cat_id]
-    if wp_savaitrastis_cat_id not in kategorijos_sarasas:
-        kategorijos_sarasas.append(wp_savaitrastis_cat_id)
+    kategorijos_sarasas = [wp_religija_cat_id, wp_savaitrastis_cat_id]
+    if (
+        wp_extra_religija_cat.isdigit()
+        and int(wp_extra_religija_cat) not in kategorijos_sarasas
+    ):
+        kategorijos_sarasas.append(int(wp_extra_religija_cat))
 
     norimas_slug = (
         f"religijos-savaitrastis-nr-{current_year}-{numeris}-{today_str}"
