@@ -85,12 +85,17 @@ parser.add_argument(
 parser.add_argument(
     "--numeris",
     default="",
-    help="Pasirinktinis leidinio numeris, pvz.: 47 arba 2026/47",
+    help="Pasirinktinis leidinio numeris, pvz.: 1, 2027/1 arba 1 (48)",
+)
+parser.add_argument(
+    "--bendras-numeris",
+    default="",
+    help="Pasirinktinis tęstinis (bendras) numeris skliaustuose, pvz.: 48",
 )
 parser.add_argument(
     "--data",
     default="",
-    help="Pasirinktinė leidinio data YYYY-MM-DD, pvz.: 2026-11-21",
+    help="Pasirinktinė leidinio data YYYY-MM-DD, pvz.: 2027-01-02",
 )
 parser.add_argument(
     "--naujienlaiskis",
@@ -214,7 +219,7 @@ else:
     )
 
 # =========================================================================
-# LEIDINIO DATOS IR NUMERIO NUSTATYMAS
+# LEIDINIO DATOS IR KLASIKINĖS NUMERACIJOS (NR. X (TĘSTINIS)) NUSTATYMAS
 # =========================================================================
 menesiai = [
     "sausio",
@@ -237,6 +242,10 @@ custom_date_raw = (
 custom_num_raw = (
     args.numeris or os.environ.get("LEIDINIO_NUMERIS_CUSTOM", "")
 ).strip()
+custom_total_raw = (
+    args.bendras_numeris
+    or os.environ.get("LEIDINIO_BENDRAS_NUMERIS_CUSTOM", "")
+).strip()
 
 now_lt = datetime.datetime.now(LT_TZ).replace(tzinfo=None)
 
@@ -250,7 +259,7 @@ if custom_date_raw:
     except ValueError:
         kritine_klaida(
             f"Neteisingas LEIDINIO_DATA_CUSTOM formatas '{custom_date_raw}'."
-            " Naudokite YYYY-MM-DD (pvz., 2026-11-21)."
+            " Naudokite YYYY-MM-DD (pvz., 2027-01-02)."
         )
 else:
     today = now_lt
@@ -271,8 +280,10 @@ savaites_laikotarpis = (
 tracker_file = "leidinio_numeris.txt"
 current_year = today.year
 numeris = 1
+bendras_numeris = 1
 saved_year = 0
 saved_num = 0
+saved_total = 0
 last_run_date = ""
 
 if os.path.exists(tracker_file):
@@ -282,21 +293,51 @@ if os.path.exists(tracker_file):
             saved_year = int(t_parts[0])
             saved_num = int(t_parts[1])
             last_run_date = t_parts[2] if len(t_parts) >= 3 else ""
+            # Kadangi leidinys pradėtas leisti 2026 m. nuo Nr. 1, jei 4-ojo lauko dar nėra – saved_total = saved_num
+            if len(t_parts) >= 4 and t_parts[3].isdigit():
+                saved_total = int(t_parts[3])
+            else:
+                saved_total = saved_num
     except Exception:
         pass
 
+
+def formatuoti_klasikini_numeri(metinis_nr, testinis_nr):
+    """Klasikinis periodikos formatas: Nr. 1 (48)."""
+    if testinis_nr > 0:
+        return f"{metinis_nr} ({testinis_nr})"
+    return str(metinis_nr)
+
+
 if custom_num_raw:
-    # Priimame tiek "47", tiek "2026/47"
-    m_num = re.match(r"^(?:(\d{4})\s*/\s*)?(\d+)$", custom_num_raw)
+    # Priimame "1", "2027/1", "1 (48)" arba "2027/1 (48)"
+    m_num = re.match(
+        r"^(?:(\d{4})\s*/\s*)?(\d+)(?:\s*\(\s*(\d+)\s*\))?$", custom_num_raw
+    )
     if not m_num:
         kritine_klaida(
             f"Neteisingas LEIDINIO_NUMERIS_CUSTOM='{custom_num_raw}'."
-            " Įrašykite skaičių (pvz., 47) arba metus/numerį (pvz., 2026/47)."
+            " Įrašykite pvz. 1, 2027/1 arba 1 (48)."
         )
     if m_num.group(1):
         current_year = int(m_num.group(1))
     numeris = int(m_num.group(2))
-    leidinio_numeris = f"{current_year}/{numeris}"
+    if custom_total_raw:
+        if not custom_total_raw.isdigit():
+            kritine_klaida(
+                f"Neteisingas LEIDINIO_BENDRAS_NUMERIS_CUSTOM='{custom_total_raw}'."
+                " Įrašykite teigiamą sveikąjį skaičių."
+            )
+        bendras_numeris = int(custom_total_raw)
+    elif m_num.group(3):
+        bendras_numeris = int(m_num.group(3))
+    else:
+        bendras_numeris = (
+            saved_total
+            if paleidimo_rezimas == "tik_atnaujinti_pdf" and saved_total > 0
+            else max(numeris, saved_total + 1)
+        )
+    leidinio_numeris = formatuoti_klasikini_numeri(numeris, bendras_numeris)
 elif paleidimo_rezimas == "tikras":
     if saved_year == current_year:
         if last_run_date == today_str:
@@ -309,26 +350,34 @@ elif paleidimo_rezimas == "tikras":
             else:
                 kritine_klaida(
                     f"Šios dienos ({today_str}) numeris jau buvo išleistas"
-                    f" ({saved_year}/{saved_num}). Jei norite tik pakeisti PDF"
-                    " failą, rinkitės PALEIDIMO_REZIMAS='tik_atnaujinti_pdf',"
-                    " arba nurodykite LEIDINIO_NUMERIS_CUSTOM."
+                    f" (Nr. {formatuoti_klasikini_numeri(saved_num, saved_total)})."
+                    " Jei norite tik pakeisti PDF failą, rinkitės"
+                    " PALEIDIMO_REZIMAS='tik_atnaujinti_pdf', arba nurodykite"
+                    " LEIDINIO_NUMERIS_CUSTOM."
                 )
         numeris = saved_num + 1
     else:
+        # Nauji metai: metinis skaitiklis pradedamas nuo 1, tęstinis tęsiasi toliau!
         numeris = 1
-    leidinio_numeris = f"{current_year}/{numeris}"
+    if custom_total_raw and custom_total_raw.isdigit():
+        bendras_numeris = int(custom_total_raw)
+    else:
+        bendras_numeris = saved_total + 1 if saved_total > 0 else numeris
+    leidinio_numeris = formatuoti_klasikini_numeri(numeris, bendras_numeris)
 elif paleidimo_rezimas == "tik_atnaujinti_pdf":
     if saved_year == current_year and saved_num > 0:
         numeris = saved_num
+        bendras_numeris = saved_total if saved_total > 0 else saved_num
     else:
         numeris = 1
-    leidinio_numeris = f"{current_year}/{numeris}"
+        bendras_numeris = saved_total + 1 if saved_total > 0 else 1
+    leidinio_numeris = formatuoti_klasikini_numeri(numeris, bendras_numeris)
 else:
     leidinio_numeris = "Bandomasis"
 
 print("=================================================================")
 print(f"PALEIDIMO REŽIMAS:      {paleidimo_rezimas}")
-print(f"LEIDINIO NUMERIS:       {leidinio_numeris}")
+print(f"LEIDINIO NUMERIS:       Nr. {leidinio_numeris}")
 print(f"LEIDINIO DATA:          {leidinio_data} ({today_str})")
 print(f"STRAIPSNIŲ INTERVALAS:  {savaites_laikotarpis}")
 print(f"WORDPRESS PUBLIKAVIMAS: {wp_rezimas}")
@@ -468,18 +517,29 @@ def gauti_paskutines_kampanijos_gavejus(ml_key):
 
 
 ankstesnio_nr_tekstas = ""
-if is_real_run and numeris > 1:
-    ankstesnis_nr_str = f"{current_year}/{numeris - 1}"
+if is_real_run and (numeris > 1 or saved_num > 0):
+    if numeris > 1:
+        ankstesnis_nr_str = formatuoti_klasikini_numeri(
+            numeris - 1, max(0, bendras_numeris - 1)
+        )
+    else:
+        # Pirmasis naujų metų numeris (pvz., 2027 Nr. 1) – nurodome paskutinį praėjusių metų numerį
+        if saved_year <= 2026:
+            ankstesnis_nr_str = f"{saved_year}/{saved_num}"
+        else:
+            ankstesnis_nr_str = formatuoti_klasikini_numeri(
+                saved_num, saved_total
+            )
     gaveju_sk = gauti_paskutines_kampanijos_gavejus(api_key)
     if gaveju_sk and gaveju_sk > 0:
         linksnis = gauti_linksni(gaveju_sk)
         ankstesnio_nr_tekstas = (
-            f"Ankstesnis savaitraščio numeris (Nr. {ankstesnis_nr_str}) buvo"
+            f"Ankstesnis savaitraščio numeris, Nr. {ankstesnis_nr_str}, buvo"
             f" išsiųstas {gaveju_sk} {linksnis}."
         )
     else:
         ankstesnio_nr_tekstas = (
-            f"Ankstesnis savaitraščio numeris (Nr. {ankstesnis_nr_str}) jau"
+            f"Ankstesnis savaitraščio numeris, Nr. {ankstesnis_nr_str}, jau"
             " pasiekė mūsų skaitytojus."
         )
 elif not is_real_run:
@@ -1604,7 +1664,6 @@ def apskaiciuoti_straipsnio_svarba(str_item):
     str_item["score_reasons"] = priezastys
     return balas
 
-
 def ar_nuotrauka_tinka_a4_virseliui(str_item):
     """Patikrina, ar straipsnio iliustracija pakankamai ryški ir proporcinga A4 viršeliui."""
     if str_item.get("is_promo"):
@@ -2318,8 +2377,8 @@ if wp_rezimas in ("publish", "draft"):
     focus_keyphrase = "kultūros savaitraštis"
     seo_title = f"Kultūros savaitraštis Nr. {leidinio_numeris} | Bernardinai.lt"
     meta_aprasymas = (
-        f"Naujausias „Bernardinai.lt“ kultūros savaitraštis (Nr."
-        f" {leidinio_numeris}). Skaitykite svarbiausius savaitės tekstus PDF"
+        f"Naujausias „Bernardinai.lt“ kultūros savaitraštis, Nr."
+        f" {leidinio_numeris}. Skaitykite svarbiausius savaitės tekstus PDF"
         " formatu."
     )[:155]
 
@@ -2327,7 +2386,7 @@ if wp_rezimas in ("publish", "draft"):
         f"Bernardinai.lt kultūros savaitraštis Nr. {leidinio_numeris}"
     )
     nuotraukos_antraste = (
-        f"„Bernardinai.lt“ kultūros savaitraštis (Nr. {leidinio_numeris})."
+        f"„Bernardinai.lt“ kultūros savaitraštis, Nr. {leidinio_numeris}."
         f" Viršelyje – iliustracija straipsniui „{cover_article_title}“."
     )
 
@@ -2390,7 +2449,7 @@ if wp_rezimas in ("publish", "draft"):
         )
     temu_sarasas_html += "</ul>"
 
-    wp_html_turinys = f"""<p>Skaitytojams pateikiame naujausią interneto dienraščio „Bernardinai.lt“ <strong>kultūros savaitraščio</strong> numerį ({leidinio_data}, Nr. {leidinio_numeris}). Šiame leidinyje rasite redaktorių atrinktus svarbiausius savaitės kultūros tekstus, menų apžvalgas ir pokalbius. Leidinys paruoštas patogiam skaitymui žurnalo formatu.</p>
+    wp_html_turinys = f"""<p>Skaitytojams pateikiame naujausią interneto dienraščio „Bernardinai.lt“ <strong>kultūros savaitraščio</strong> numerį – {leidinio_data}, Nr. {leidinio_numeris}. Šiame leidinyje rasite redaktorių atrinktus svarbiausius savaitės kultūros tekstus, menų apžvalgas ir pokalbius. Leidinys paruoštas patogiam skaitymui žurnalo formatu.</p>
 {temu_sarasas_html}
 <p style="margin: 30px 0; text-align: center;">
     <a href="{pdf_url}" target="_blank" rel="noopener noreferrer" style="background-color: #7a2222; color: #ffffff; padding: 14px 28px; text-decoration: none; font-weight: bold; border-radius: 5px; display: inline-block; font-size: 16px;">
@@ -2651,17 +2710,22 @@ if paleidimo_rezimas == "tikras":
     if atnaujinti_skaitikli:
         try:
             with open(tracker_file, "w", encoding="utf-8") as f:
-                f.write(f"{current_year}/{numeris}/{today_str}")
+                f.write(
+                    f"{current_year}/{numeris}/{today_str}/{bendras_numeris}"
+                )
             print(
                 f">>> Leidinio numeris atnaujintas ir išsaugotas:"
-                f" {current_year}/{numeris}/{today_str}"
+                f" {current_year}/{numeris}/{today_str}/{bendras_numeris}"
+                f" (Nr. {formatuoti_klasikini_numeri(numeris, bendras_numeris)})"
             )
         except Exception as e:
             print(f"Nepavyko išsaugoti numerio failo: {e}")
     else:
         print(
-            f">>> Išleistas ankstesnis numeris ({current_year}/{numeris}),"
-            f" todėl pagrindinis skaitiklis ({saved_year}/{saved_num})"
+            f">>> Išleistas ankstesnis numeris"
+            f" ({current_year}, Nr. {formatuoti_klasikini_numeri(numeris, bendras_numeris)}),"
+            f" todėl pagrindinis skaitiklis"
+            f" ({saved_year}, Nr. {formatuoti_klasikini_numeri(saved_num, saved_total)})"
             " nekeičiamas."
         )
 elif paleidimo_rezimas == "tik_atnaujinti_pdf":
@@ -2673,7 +2737,7 @@ else:
     if not os.path.exists(tracker_file):
         try:
             with open(tracker_file, "w", encoding="utf-8") as f:
-                f.write(f"{current_year}/0/2000-01-01")
+                f.write(f"{current_year}/0/2000-01-01/0")
         except Exception:
             pass
     print(
