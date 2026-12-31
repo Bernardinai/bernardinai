@@ -41,6 +41,7 @@ _API_CACHE = {}
 _PDF_IMG_CACHE = {}
 _ROTATION_CACHE = {}
 _PDF_INLINE_CURSOR = {}
+_AD_IMG_CURSOR = {}
 
 
 def _theme_for_edition(leidinio_tipas):
@@ -103,8 +104,8 @@ def _email_safe_img_url(url):
 
 def _extract_clean_static_frame(im):
     """
-    Jei baneris yra animuotas GIF/WebP, naudoja paties Pillow integruotą kadrų dekodavimą
-    (kad nesusilietų skirtingos skaidrės!) ir parenka švarų, ilgiausiai rodomą kadrą.
+    Jei baneris yra animuotas GIF/WebP, parenka švarų, ilgiausiai rodomą (pagrindinį CTA)
+    kadrą, kad PDF neatsirastų pusiau išblukusių perėjimo (fade) skaidrių.
     """
     n_frames = getattr(im, "n_frames", 1)
     if not getattr(im, "is_animated", False) or n_frames <= 1:
@@ -118,7 +119,6 @@ def _extract_clean_static_frame(im):
         try:
             im.seek(idx)
             dur = int(im.info.get("duration", 0) or 0)
-            # Pillow pats tvarkingai pritaiko GIF disposal_method – jokio rankinio sulipdymo!
             snap = im.convert("RGBA").copy()
             if dur > max_dur:
                 max_dur = dur
@@ -130,11 +130,10 @@ def _extract_clean_static_frame(im):
         im.seek(0)
         return im.convert("RGBA")
 
-    # Parenkame paskutinį ilgos trukmės kadrą (dažniausiai aiškiausia pagrindinė / CTA skaidrė)
+    # Parenkame paskutinį tiksliai ilgiausios trukmės kadrą (vengiame tarpinių fade kadrų)
     if max_dur >= 300:
-        min_good = int(max_dur * 0.75)
         for dur, snap in reversed(frames_info):
-            if dur >= min_good:
+            if dur == max_dur:
                 return snap
 
     return frames_info[-1][1]
@@ -322,8 +321,50 @@ def _build_rotation_pool(leidinio_tipas):
     return rotation
 
 
+def _pick_next_ad_image(data, siauras=False):
+    """
+    Rotuoja per visus kampanijos paveikslėlius (imgs / imgs_box iš bernardinai-ads v2.7.2),
+    kad tas pats rėmėjas PDF numeryje kaskart rodytų vis kitą savo banerį.
+    """
+    candidates = []
+    if siauras:
+        raw_list = data.get("imgs_box") or data.get("imgs") or []
+        fallback_single = data.get("img_box") or data.get("img") or ""
+    else:
+        raw_list = data.get("imgs") or []
+        fallback_single = data.get("img") or ""
+
+    if isinstance(raw_list, list):
+        for u in raw_list:
+            u_clean = (str(u) if u else "").strip()
+            if u_clean and u_clean not in candidates:
+                candidates.append(u_clean)
+
+    fb_clean = (str(fallback_single) if fallback_single else "").strip()
+    if fb_clean and fb_clean not in candidates:
+        candidates.append(fb_clean)
+
+    if not candidates:
+        return ""
+    if len(candidates) == 1:
+        return candidates[0]
+
+    ad_key = (data.get("id") or data.get("title") or "ad", "box" if siauras else "wide")
+    cursor = _AD_IMG_CURSOR.get(ad_key, 0)
+    chosen = candidates[cursor % len(candidates)]
+    _AD_IMG_CURSOR[ad_key] = (cursor + 1) % len(candidates)
+    return chosen
+
+
 def _render_image_banner(
-    img_src, link_url, title, formatas, siauras=False, theme=None
+    img_src,
+    link_url,
+    title,
+    formatas,
+    siauras=False,
+    theme=None,
+    img_w=0,
+    img_h=0,
 ):
     final_url = _normalize_click_url(link_url)
     e_url = html.escape(final_url, quote=True)
@@ -331,33 +372,53 @@ def _render_image_banner(
     th = theme or _theme_for_edition("kultura")
 
     if formatas == "pdf":
+        aspect = (float(img_w) / float(img_h)) if (img_w > 0 and img_h > 0) else 2.5
+
         if siauras:
             # Kompaktiškas 2-stulpelių intarpas su aktyvia nuoroda tiek ant paveikslėlio, tiek apačioje
             return f"""
-            <div class="ad-box" style="width: 100%; max-width: 100%; padding: 8px; border: 1px solid {th['border']}; background-color: {th['bg']}; border-radius: 6px; margin: 18px 0 12px 0; box-sizing: border-box; break-inside: avoid; page-break-inside: avoid; text-align: center;">
+            <div class="ad-box" style="width: 100%; max-width: 100%; padding: 7px 8px; border: 1px solid {th['border']}; background-color: {th['bg']}; border-radius: 6px; margin: 14px 0 10px 0; box-sizing: border-box; break-inside: avoid; page-break-inside: avoid; text-align: center;">
                 <div style="font-size: 7pt; color: #78716c; text-transform: uppercase; letter-spacing: 0.9px; margin-bottom: 5px; text-align: center;">Reklama</div>
                 <a href="{e_url}" style="display: block; width: 100%; text-decoration: none; border: 0;">
-                    <img src="{img_src}" alt="{e_title}" style="width: 100%; max-height: 210px; height: auto; object-fit: contain; border-radius: 4px; display: block; margin: 0 auto; border: 0;">
+                    <img src="{img_src}" alt="{e_title}" style="width: 100%; max-height: 195px; height: auto; object-fit: contain; border-radius: 4px; display: block; margin: 0 auto; border: 0;">
                 </a>
-                <div style="margin-top: 6px; text-align: center;">
+                <div style="margin-top: 5px; text-align: center;">
                     <a href="{e_url}" style="font-size: 8pt; font-weight: bold; color: {th['accent']}; text-decoration: none;">Atidaryti pasiūlymą →</a>
                 </div>
             </div>
             """
-        # 1 VARIANTAS: pilno 100 % A4 pločio žurnalinis rėmėjo intarpas (paspaudžiamas ir baneris, ir tekstinė nuoroda!)
+
+        if aspect < 2.0:
+            # Kvadratinis / kompaktiškas baneris (pvz., 300x250): centruota elegantiška kortelė be tuščių šonų!
+            return f"""
+            <div class="ad-box" style="width: 100%; max-width: 340px; padding: 8px 12px 9px 12px; border: 1px solid {th['border']}; border-top: 2.5px solid {th['accent']}; background-color: {th['bg']}; border-radius: 8px; margin: 14px auto 8px auto; box-sizing: border-box; break-inside: avoid; page-break-inside: avoid; text-align: center;">
+                <table width="100%" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: collapse; margin-bottom: 5px;">
+                    <tr>
+                        <td style="text-align: left; font-size: 7.2pt; font-weight: bold; color: {th['accent']}; text-transform: uppercase; letter-spacing: 0.9px;">Rėmėjas &nbsp;•&nbsp; Reklama</td>
+                        <td style="text-align: right; font-size: 7.8pt;"><a href="{e_url}" style="color: {th['accent']}; text-decoration: none; font-weight: bold;">Atidaryti →</a></td>
+                    </tr>
+                </table>
+                <a href="{e_url}" style="display: block; width: 100%; text-decoration: none; border: 0;">
+                    <img src="{img_src}" alt="{e_title}" style="width: 100%; max-height: 175px; height: auto; object-fit: contain; border-radius: 5px; display: block; margin: 0 auto; border: 0;">
+                </a>
+            </div>
+            """
+
+        # Platus horizontalus (pvz., 980x200 / 970x250 / 750x250): pilnas 100 % A4 plotis, kompaktiškas aukštis (kad neliktų tuščių puslapių)
         return f"""
-        <div class="ad-box" style="width: 100%; max-width: 100%; padding: 10px 14px 12px 14px; border: 1px solid {th['border']}; border-top: 2.5px solid {th['accent']}; background-color: {th['bg']}; border-radius: 8px; margin: 22px 0 10px 0; box-sizing: border-box; break-inside: avoid; page-break-inside: avoid; text-align: center;">
-            <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-bottom: 7px;">
+        <div class="ad-box" style="width: 100%; max-width: 100%; padding: 8px 12px 9px 12px; border: 1px solid {th['border']}; border-top: 2.5px solid {th['accent']}; background-color: {th['bg']}; border-radius: 8px; margin: 14px 0 8px 0; box-sizing: border-box; break-inside: avoid; page-break-inside: avoid; text-align: center;">
+            <table width="100%" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: collapse; margin-bottom: 5px;">
                 <tr>
-                    <td align="left" style="font-size: 7.5pt; font-weight: bold; color: {th['accent']}; text-transform: uppercase; letter-spacing: 1.1px;">Rėmėjas &nbsp;•&nbsp; Reklama</td>
-                    <td align="right" style="font-size: 8pt;"><a href="{e_url}" style="color: {th['accent']}; text-decoration: none; font-weight: bold;">Atidaryti pasiūlymą →</a></td>
+                    <td style="text-align: left; font-size: 7.5pt; font-weight: bold; color: {th['accent']}; text-transform: uppercase; letter-spacing: 1.1px;">Rėmėjas &nbsp;•&nbsp; Reklama</td>
+                    <td style="text-align: right; font-size: 8pt;"><a href="{e_url}" style="color: {th['accent']}; text-decoration: none; font-weight: bold;">Atidaryti pasiūlymą →</a></td>
                 </tr>
             </table>
             <a href="{e_url}" style="display: block; width: 100%; text-decoration: none; border: 0;">
-                <img src="{img_src}" alt="{e_title}" style="width: 100%; max-height: 210px; height: auto; object-fit: contain; border-radius: 5px; display: block; margin: 0 auto; border: 0;">
+                <img src="{img_src}" alt="{e_title}" style="width: 100%; max-height: 155px; height: auto; object-fit: contain; border-radius: 5px; display: block; margin: 0 auto; border: 0;">
             </a>
         </div>
         """
+
     return f"""
     <div style="text-align: center; margin: 28px 0; padding: 14px 0; border-top: 1px solid #eee; border-bottom: 1px solid #eee;">
         <div style="font-size: 10px; color: #888; text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 6px;">Reklama</div>
@@ -379,18 +440,18 @@ def _render_smart_house_ad(ad_data, formatas, siauras=False, theme=None):
         ),
         quote=True,
     )
-    box_margin = "18px 0 12px 0" if siauras else "22px 0 10px 0"
+    box_margin = "14px 0 10px 0" if siauras else "14px 0 8px 0"
 
     if kind == "smart_sms":
         if formatas == "pdf":
             return f"""
-            <div class="ad-box" style="width: 100%; max-width: 100%; background-color: {th['bg']}; border: 1px solid {th['border']}; border-left: 4px solid {accent}; border-radius: 8px; padding: 14px 18px; margin: {box_margin}; box-sizing: border-box; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+            <div class="ad-box" style="width: 100%; max-width: 100%; background-color: {th['bg']}; border: 1px solid {th['border']}; border-left: 4px solid {accent}; border-radius: 8px; padding: 12px 16px; margin: {box_margin}; box-sizing: border-box; text-align: left; break-inside: avoid; page-break-inside: avoid;">
                 <div style="font-size: 8pt; font-weight: bold; color: {accent}; text-transform: uppercase; letter-spacing: 0.7px; margin-bottom: 4px;">Greita parama „Bernardinai.lt“ • SMS 1679</div>
-                <div style="font-size: 11pt; font-weight: bold; color: #1c1917; margin-bottom: 6px;">Prisidėkite prie laisvo žodžio viena SMS žinute:</div>
-                <div style="font-size: 9.5pt; color: #444; line-height: 1.45; margin-bottom: 10px;">
+                <div style="font-size: 11pt; font-weight: bold; color: #1c1917; margin-bottom: 5px;">Prisidėkite prie laisvo žodžio viena SMS žinute:</div>
+                <div style="font-size: 9.5pt; color: #444; line-height: 1.45; margin-bottom: 9px;">
                     Siųskite <strong>iv2 bernardinai</strong> (2 €), <strong>iv5 bernardinai</strong> (5 €) arba <strong>iv8 bernardinai</strong> (8 €) numeriu <strong>1679</strong>.
                 </div>
-                <a href="{click_url}" style="display: inline-block; background-color: #1c1917; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 9pt; padding: 7px 15px; border-radius: 5px;">Paremti internetu (100% redakcijai) →</a>
+                <a href="{click_url}" style="display: inline-block; background-color: #1c1917; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 9pt; padding: 6px 14px; border-radius: 5px;">Paremti internetu (100% redakcijai) →</a>
             </div>
             """
         return f"""
@@ -411,12 +472,12 @@ def _render_smart_house_ad(ad_data, formatas, siauras=False, theme=None):
     if kind == "smart_gpm":
         if formatas == "pdf":
             return f"""
-            <div class="ad-box" style="width: 100%; max-width: 100%; background-color: {accent}; border: none; border-radius: 8px; padding: 16px 20px; margin: {box_margin}; box-sizing: border-box; color: #ffffff; text-align: left; break-inside: avoid; page-break-inside: avoid;">
-                <div style="font-size: 13pt; font-weight: bold; color: #ffffff; margin-bottom: 5px;">Skirkite 1,2 % GPM „Bernardinai.lt“</div>
-                <div style="font-size: 9.5pt; color: #f3f4f6; line-height: 1.45; margin-bottom: 11px;">
+            <div class="ad-box" style="width: 100%; max-width: 100%; background-color: {accent}; border: none; border-radius: 8px; padding: 14px 18px; margin: {box_margin}; box-sizing: border-box; color: #ffffff; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+                <div style="font-size: 12.5pt; font-weight: bold; color: #ffffff; margin-bottom: 4px;">Skirkite 1,2 % GPM „Bernardinai.lt“</div>
+                <div style="font-size: 9.5pt; color: #f3f4f6; line-height: 1.45; margin-bottom: 9px;">
                     Tai Jums nieko papildomai nekainuoja. Gavėjo kodas VMI EDS sistemoje: <strong>300671187</strong> (VšĮ Bernardinai.lt).
                 </div>
-                <a href="{click_url}" style="display: inline-block; background-color: #ffffff; color: {accent}; text-decoration: none; font-weight: bold; font-size: 9pt; padding: 7px 15px; border-radius: 5px;">Kaip skirti per 2 min. →</a>
+                <a href="{click_url}" style="display: inline-block; background-color: #ffffff; color: {accent}; text-decoration: none; font-weight: bold; font-size: 9pt; padding: 6px 14px; border-radius: 5px;">Kaip skirti per 2 min. →</a>
             </div>
             """
         return f"""
@@ -435,13 +496,13 @@ def _render_smart_house_ad(ad_data, formatas, siauras=False, theme=None):
 
     if formatas == "pdf":
         return f"""
-        <div class="ad-box" style="width: 100%; max-width: 100%; background-color: #1c1917; border: none; border-left: 4px solid {accent}; border-radius: 8px; padding: 16px 20px; margin: {box_margin}; box-sizing: border-box; color: #ffffff; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+        <div class="ad-box" style="width: 100%; max-width: 100%; background-color: #1c1917; border: none; border-left: 4px solid {accent}; border-radius: 8px; padding: 14px 18px; margin: {box_margin}; box-sizing: border-box; color: #ffffff; text-align: left; break-inside: avoid; page-break-inside: avoid;">
             <div style="font-size: 8pt; text-transform: uppercase; color: #e2c9c3; letter-spacing: 0.7px; margin-bottom: 4px;">Nepriklausoma žurnalistika • 100% redakcijai</div>
-            <div style="font-size: 12pt; font-weight: bold; color: #ffffff; margin-bottom: 6px;">Laisvas žodis gyvas Jūsų dėka.</div>
-            <div style="font-size: 9.5pt; color: #d6d3d1; line-height: 1.45; margin-bottom: 11px;">
+            <div style="font-size: 11.5pt; font-weight: bold; color: #ffffff; margin-bottom: 5px;">Laisvas žodis gyvas Jūsų dėka.</div>
+            <div style="font-size: 9.5pt; color: #d6d3d1; line-height: 1.45; margin-bottom: 9px;">
                 „Bernardinai.lt“ kuria atvirą turinį be mokamų sienų tik skaitytojų paramos dėka.
             </div>
-            <a href="{click_url}" style="display: inline-block; background-color: {accent}; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 9pt; padding: 7px 15px; border-radius: 5px;">Paremti „Bernardinai.lt“ →</a>
+            <a href="{click_url}" style="display: inline-block; background-color: {accent}; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 9pt; padding: 6px 14px; border-radius: 5px;">Paremti „Bernardinai.lt“ →</a>
         </div>
         """
     return f"""
@@ -477,8 +538,8 @@ def _render_showcase_block(sc, formatas, siauras=False, theme=None):
 
     if formatas == "pdf":
         max_cards = 2 if siauras else 3
-        img_max_h = 75 if siauras else 100
-        box_margin = "18px 0 12px 0" if siauras else "22px 0 10px 0"
+        img_max_h = 75 if siauras else 95
+        box_margin = "14px 0 10px 0" if siauras else "14px 0 8px 0"
         cards_html = ""
         if is_gymglish:
             rows = ""
@@ -496,7 +557,7 @@ def _render_showcase_block(sc, formatas, siauras=False, theme=None):
                     f'<a href="{it_u}" style="display: block; text-decoration: none; color: {accent}; font-weight: bold;">{it_p} →</a>'
                     f"</td></tr>"
                 )
-            cards_html = f'<table width="100%" cellpadding="0" cellspacing="4" border="0" style="margin-bottom: 8px; border-collapse: separate;">{rows}</table>'
+            cards_html = f'<table width="100%" cellpadding="0" cellspacing="4" border="0" style="width: 100%; margin-bottom: 8px; border-collapse: separate;">{rows}</table>'
         else:
             valid_cards = []
             for it in items:
@@ -525,19 +586,19 @@ def _render_showcase_block(sc, formatas, siauras=False, theme=None):
                     f'<div style="font-size: 8.5pt; font-weight: bold; color: #1b7e2b;">{it_p} <span style="color: {accent};">{it_cta}</span></div>'
                     f"</a></td>"
                 )
-            cards_html = f'<table width="100%" cellpadding="0" cellspacing="6" border="0" style="margin-bottom: 6px; border-collapse: separate;"><tr>{cells}</tr></table>'
+            cards_html = f'<table width="100%" cellpadding="0" cellspacing="6" border="0" style="width: 100%; margin-bottom: 6px; border-collapse: separate;"><tr>{cells}</tr></table>'
 
         return f"""
-        <div class="ad-box" style="width: 100%; max-width: 100%; background-color: #fdfcfb; border: 1px solid #e5e0dc; border-left: 4px solid {accent}; border-radius: 8px; padding: 13px 16px; margin: {box_margin}; box-sizing: border-box; text-align: left; break-inside: avoid; page-break-inside: avoid;">
+        <div class="ad-box" style="width: 100%; max-width: 100%; background-color: #fdfcfb; border: 1px solid #e5e0dc; border-left: 4px solid {accent}; border-radius: 8px; padding: 11px 14px; margin: {box_margin}; box-sizing: border-box; text-align: left; break-inside: avoid; page-break-inside: avoid;">
             <div style="margin-bottom: 5px;">
                 <span style="display: inline-block; background-color: {accent}; color: #ffffff; font-size: 7.5pt; font-weight: bold; text-transform: uppercase; padding: 2px 8px; border-radius: 3px;">{badge}</span>
                 <span style="font-size: 7.5pt; color: #6b7280; text-transform: uppercase; margin-left: 6px;">Partnerių turinys • Reklama</span>
             </div>
-            <div style="font-size: 11pt; font-weight: bold; color: #111827; line-height: 1.25; margin-bottom: 4px;">{heading}</div>
-            <div style="font-size: 9pt; color: #4b5563; line-height: 1.38; margin-bottom: 9px;">{sub}</div>
+            <div style="font-size: 10.5pt; font-weight: bold; color: #111827; line-height: 1.25; margin-bottom: 4px;">{heading}</div>
+            <div style="font-size: 8.8pt; color: #4b5563; line-height: 1.38; margin-bottom: 8px;">{sub}</div>
             {cards_html}
             <div style="text-align: right;">
-                <a href="{btn_url}" style="display: inline-block; font-size: 8.5pt; font-weight: bold; color: {accent}; text-decoration: none; border: 1px solid {accent}; padding: 5px 12px; border-radius: 4px; background: #ffffff;">{btn_label}</a>
+                <a href="{btn_url}" style="display: inline-block; font-size: 8.5pt; font-weight: bold; color: {accent}; text-decoration: none; border: 1px solid {accent}; padding: 4px 11px; border-radius: 4px; background: #ffffff;">{btn_label}</a>
             </div>
         </div>
         """
@@ -647,11 +708,7 @@ def _render_single_entry(entry, formatas, siauras=False, theme=None):
     elif src == "wp_ad":
         kind = data.get("kind", "image")
         if kind == "image":
-            raw_img = (
-                (data.get("img_box") or data.get("img", ""))
-                if siauras
-                else data.get("img", "")
-            )
+            raw_img = _pick_next_ad_image(data, siauras=siauras)
             click_target = (
                 data.get("click_url") or data.get("url") or data.get("link")
             )
@@ -668,8 +725,10 @@ def _render_single_entry(entry, formatas, siauras=False, theme=None):
                     formatas,
                     siauras=siauras,
                     theme=theme,
+                    img_w=w,
+                    img_h=h,
                 )
-            img_src = _email_safe_img_url(data.get("img", ""))
+            img_src = _email_safe_img_url(raw_img)
             if img_src:
                 return _render_image_banner(
                     img_src,
@@ -710,8 +769,8 @@ def gauti_reklamos_bloka(leidinio_tipas, vieta_idx=0, formatas="pdf", siauras=Fa
 
 def gauti_pilno_puslapio_reklama(leidinio_tipas, pradzia_idx=0):
     """
-    1 VARIANTAS: Pilno 100 % A4 pločio natūralus rėmėjo intarpas tarp straipsnių
-    (be priverstinio tuščio puslapio lūžio, su sąžininga nuoseklia visų rėmėjų rotacija).
+    Pilno pločio (arba centruoto kompaktiško, jei kvadratinis) rėmėjo intarpas tarp straipsnių
+    su nuoseklia visų rėmėjų ir jų kelių banerių rotacija.
     """
     key = (leidinio_tipas or "kultura").lower().strip()
     theme = _theme_for_edition(key)
