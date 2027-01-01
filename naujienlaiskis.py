@@ -2457,9 +2457,8 @@ if wp_rezimas in ("publish", "draft"):
     </a>
 </p>"""
 
-    kategorijos_sarasas = [wp_category]
-    if wp_savaitrastis_cat_id not in kategorijos_sarasas:
-        kategorijos_sarasas.append(wp_savaitrastis_cat_id)
+    # Priskiriame tik vaikinę savaitraščio parubrikę (65160), kad derėtų su WP radio kategorijų įskiepiu
+    kategorijos_sarasas = [wp_savaitrastis_cat_id]
 
     norimas_slug = (
         f"kulturos-savaitrastis-nr-{current_year}-{numeris}-{today_str}"
