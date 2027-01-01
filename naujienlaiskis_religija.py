@@ -2495,12 +2495,8 @@ if wp_rezimas in ("publish", "draft"):
     </a>
 </p>"""
 
-    kategorijos_sarasas = [wp_religija_cat_id, wp_savaitrastis_cat_id]
-    if (
-        wp_extra_religija_cat.isdigit()
-        and int(wp_extra_religija_cat) not in kategorijos_sarasas
-    ):
-        kategorijos_sarasas.append(int(wp_extra_religija_cat))
+    # Priskiriame tik vaikinę savaitraščio parubrikę (65204), kad derėtų su WP radio kategorijų įskiepiu
+    kategorijos_sarasas = [wp_savaitrastis_cat_id]
 
     norimas_slug = (
         f"religijos-savaitrastis-nr-{current_year}-{numeris}-{today_str}"
